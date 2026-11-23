@@ -132,6 +132,7 @@ pub struct App {
     candidates: Vec<String>,
     candidate: String,
     open_game: Option<usize>,
+    frames: u8,
 }
 
 impl App {
@@ -145,6 +146,18 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // eframe shows the window after its first frame whatever the viewport says, so a -hidden start
+        // (the logon task) opened in a window. Hide it again on the second frame.
+        if self.frames < 2 {
+            self.frames += 1;
+            if !state::shared().window_visible {
+                if self.frames == 2 {
+                    window::hide();
+                } else {
+                    ctx.request_repaint();
+                }
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
             // The close button sends the app to the tray; Exit lives in the tray menu.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
