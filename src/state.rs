@@ -40,6 +40,8 @@ pub struct Caps {
     pub hid_lighting: bool,
     pub battery_limit: bool,
     pub boot_effect: Option<bool>,
+    /// Windows Fast Startup is on and startup apps start without delay.
+    pub fast_boot: Option<bool>,
     pub usb_charging: Option<u8>,
     pub max_hz: u32,
     pub startup: Option<bool>,

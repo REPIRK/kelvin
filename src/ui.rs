@@ -903,12 +903,14 @@ impl App {
             "PredatorSense key changes power mode",
         );
         switch(ui, &mut s.tray_shows_temp, "Temperature in the tray");
-        let mut boot = s.boot_effect.or(caps.boot_effect).unwrap_or(true);
-        if (caps.boot_effect.is_some() || s.boot_effect.is_some())
-            && switch(ui, &mut boot, "Boot animation and sound").changed()
-        {
-            s.boot_effect = Some(boot);
+        let mut fast = s.fast_boot.or(caps.fast_boot).unwrap_or(false);
+        if switch(ui, &mut fast, "Fast boot").changed() {
+            s.fast_boot = Some(fast);
         }
+        note(
+            ui,
+            "Windows Fast Startup, and startup apps without the 10 s delay. The Predator boot animation and sound stay off.",
+        );
 
         rule(ui);
         egui::CollapsingHeader::new(RichText::new("Firmware log").size(12.5).color(TEXT_DIM))

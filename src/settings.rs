@@ -210,7 +210,8 @@ pub struct Settings {
     pub battery_limit: bool,
     /// None: leave the firmware's value.
     pub usb_charging: Option<u8>,
-    pub boot_effect: Option<bool>,
+    /// Windows Fast Startup and no delay before startup apps. None leaves Windows as it is.
+    pub fast_boot: Option<bool>,
     /// The PredatorSense / mode key cycles power modes.
     pub key_cycles_power: bool,
     pub tray_shows_temp: bool,
@@ -271,7 +272,7 @@ impl Default for Settings {
             refresh_max: true,
             battery_limit: false,
             usb_charging: None,
-            boot_effect: None,
+            fast_boot: None,
             key_cycles_power: true,
             tray_shows_temp: true,
             turbo_off_quiet: true,

@@ -4,13 +4,16 @@
 //! readable, so it is learned: while the fans are in Auto, each telemetry tick records each fan's RPM against
 //! the hotter of CPU/GPU, one table per power mode (Quiet's Auto is not Turbo's). In Auto+ the fans run in the
 //! EC's custom mode and the duty is steered until the measured RPM is the learned RPM × (1 + N%). Steering by
-//! RPM means no fan's duty-to-RPM curve has to be known. Where nothing is learned yet, the duty comes from the
-//! fan curve plus N points.
+//! RPM means no fan's duty-to-RPM curve has to be known. Where nothing is learned yet for this power mode and
+//! temperature, Auto+ runs the EC's own Auto and learns from it: the fan curve plus N points ran the fans near
+//! Max in Turbo at 75 °C, far above what the EC does there.
 //!
 //! **Smoothing**: the temperature that drives Auto+ and the curve rises at once and falls slowly, so a short
 //! spike does not make the fans surge and drop.
 //!
-//! **Guard**: in any mode this app steers, 95 °C held for 10 s sends the fans to Max until 85 °C.
+//! **Guard**: in Fixed and Curve, 95 °C held for 10 s sends the fans to Max until 85 °C. Auto+ never runs
+//! below the EC's Auto, and the HX CPUs sit at 95 °C in Turbo by design, so there the guard only made the fans
+//! jump between Max and Auto.
 
 use std::collections::HashMap;
 
@@ -47,9 +50,7 @@ pub struct Fans {
     hot_ticks: u32,
     cool_ticks: u32,
     pub guard: bool,
-    /// Ticks the duty sat at a limit while the RPM stayed on the wrong side of the target.
-    stuck: [u32; 2],
-    /// The firmware takes duty writes but the fans do not follow them: Auto+ hands over to Auto.
+    /// The fan test found that the fans do not follow duty writes: Auto+ hands over to Auto.
     pub ignored: bool,
 }
 
@@ -82,7 +83,6 @@ impl Fans {
             hot_ticks: 0,
             cool_ticks: 0,
             guard: false,
-            stuck: [0; 2],
             ignored: false,
         }
     }
@@ -110,7 +110,7 @@ impl Fans {
     }
 
     /// Feeds one telemetry tick into the smoothed temperature and the guard. Returns the smoothed value.
-    pub fn observe(&mut self, temp: u32, steered: bool) -> f32 {
+    pub fn observe(&mut self, temp: u32, guarded: bool) -> f32 {
         let t = temp as f32;
         let s = match self.smoothed {
             Some(prev) if t < prev => (prev - FALL_PER_TICK).max(t),
@@ -118,7 +118,7 @@ impl Fans {
         };
         self.smoothed = Some(s);
 
-        if steered && temp >= 95 {
+        if guarded && temp >= 95 {
             self.hot_ticks += 1;
             self.cool_ticks = 0;
             if self.hot_ticks >= 5 {
@@ -134,7 +134,7 @@ impl Fans {
         } else {
             self.hot_ticks = 0;
         }
-        if !steered {
+        if !guarded {
             self.guard = false;
         }
         s
@@ -215,22 +215,10 @@ impl Fans {
         } else {
             let error = target - rpm;
             // About 1% duty per 150 RPM of error per tick, limited so a bad reading cannot swing the fan.
-            self.duty[f] = (self.duty[f] + (error / 150.0).clamp(-3.0, 3.0)).clamp(10.0, 100.0);
-            // At a limit and still far off for 40 s: the fan is not following the duty.
-            let at_floor = self.duty[f] <= 10.0 && error < -400.0;
-            let at_top = self.duty[f] >= 100.0 && error > 400.0;
-            self.stuck[f] = if at_floor || at_top {
-                self.stuck[f] + 1
-            } else {
-                0
-            };
-            if self.stuck[f] >= 20 && !self.ignored {
-                self.ignored = true;
-                crate::diag::log(format!(
-                    "Fan {f} does not follow the duty: {rpm:.0} rpm at {:.0}%, target {target:.0}",
-                    self.duty[f]
-                ));
-            }
+            // Up twice as fast as down: the firmware holds its own minimum when hot, which winds the duty down
+            // to the floor while the fan spins above target, and from there it must catch up a rising target.
+            // (That floor once read as "the fans ignore set speeds" and switched Auto+ off for the session.)
+            self.duty[f] = (self.duty[f] + (error / 150.0).clamp(-3.0, 6.0)).clamp(10.0, 100.0);
             if rpm > STOPPED_RPM && error.abs() < 200.0 {
                 self.rpm_per_duty[f] += (rpm / self.duty[f] - self.rpm_per_duty[f]) * 0.1;
             }

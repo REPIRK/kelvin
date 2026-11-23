@@ -382,6 +382,84 @@ pub fn windowed_process_names() -> Vec<String> {
     names
 }
 
+const FAST_STARTUP_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power";
+const STARTUP_DELAY_KEY: &str =
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize";
+
+fn run(exe: &str, args: &[&str]) -> Option<String> {
+    let o = Command::new(exe)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    o.status
+        .success()
+        .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+fn reg_dword(key: &str, name: &str) -> Option<u32> {
+    let out = run("reg.exe", &["query", key, "/v", name])?;
+    let hex = out.split_whitespace().last()?.trim_start_matches("0x");
+    u32::from_str_radix(hex, 16).ok()
+}
+
+/// Fast Startup on (it needs hibernation) and no delay before startup apps.
+pub fn fast_boot() -> bool {
+    reg_dword(FAST_STARTUP_KEY, "HiberbootEnabled") == Some(1)
+        && reg_dword(STARTUP_DELAY_KEY, "StartupDelayInMSec") == Some(0)
+}
+
+pub fn set_fast_boot(on: bool) -> bool {
+    let mut ok = true;
+    if on {
+        ok &= run("powercfg.exe", &["/hibernate", "on"]).is_some();
+        ok &= run(
+            "reg.exe",
+            &[
+                "add",
+                STARTUP_DELAY_KEY,
+                "/v",
+                "StartupDelayInMSec",
+                "/t",
+                "REG_DWORD",
+                "/d",
+                "0",
+                "/f",
+            ],
+        )
+        .is_some();
+    } else {
+        // Hibernation stays: the user may use it apart from Fast Startup.
+        ok &= run(
+            "reg.exe",
+            &[
+                "delete",
+                STARTUP_DELAY_KEY,
+                "/v",
+                "StartupDelayInMSec",
+                "/f",
+            ],
+        )
+        .is_some();
+    }
+    ok &= run(
+        "reg.exe",
+        &[
+            "add",
+            FAST_STARTUP_KEY,
+            "/v",
+            "HiberbootEnabled",
+            "/t",
+            "REG_DWORD",
+            "/d",
+            if on { "1" } else { "0" },
+            "/f",
+        ],
+    )
+    .is_some();
+    ok
+}
+
 pub fn restart_windows() {
     let _ = Command::new("shutdown.exe")
         .args(["/r", "/t", "0"])

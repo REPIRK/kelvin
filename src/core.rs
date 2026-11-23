@@ -29,6 +29,7 @@ struct Applied {
     battery_limit_at: Option<Instant>,
     usb_charging: Option<u8>,
     boot_effect: Option<bool>,
+    fast_boot: Option<bool>,
     overdrive: Option<bool>,
     turbo: Option<bool>,
     lights: [Option<Vec<Report>>; 3],
@@ -203,10 +204,9 @@ impl Core {
         } else {
             self.acer.last_error.clone()
         };
+        self.applied.boot_effect = boot;
+        sh.caps.fast_boot = Some(sys::fast_boot());
         // Firmware values the user never chose stay as they are.
-        if sh.settings.boot_effect.is_none() {
-            self.applied.boot_effect = boot;
-        }
         if sh.settings.overdrive.is_none() {
             self.applied.overdrive = overdrive;
         }
@@ -490,7 +490,9 @@ impl Core {
         self.rpm = [self.acer.cpu_fan_rpm(), self.acer.gpu_fan_rpm()];
         let hot = self.temps[0].max(self.temps[1]);
         let eff = self.effective();
-        self.smoothed = self.fans.observe(hot, eff.fan.is_steered());
+        self.smoothed = self
+            .fans
+            .observe(hot, matches!(eff.fan, FanKind::Fixed | FanKind::Curve));
         self.sensor_fail = if hot == 0 { self.sensor_fail + 1 } else { 0 };
 
         let rivals = sys::rivals();
@@ -505,9 +507,16 @@ impl Core {
             cpu_rpm: self.rpm[0] as u16,
             gpu_rpm: self.rpm[1] as u16,
         });
+        // The shown temperature is the mean of the last 6 s. The EC reports the hottest core right now, and
+        // the 275HX jumps to 85-95 °C for a second on any burst (an app starting), which read as a wrong sensor.
+        let recent = sh.history.iter().rev().take(3);
+        let n = recent.len().max(1) as u32;
+        let (c, g) = recent.fold((0u32, 0u32), |(c, g), s| {
+            (c + s.cpu_temp as u32, g + s.gpu_temp as u32)
+        });
         let t = &mut sh.tele;
-        t.cpu_temp = self.temps[0];
-        t.gpu_temp = self.temps[1];
+        t.cpu_temp = (c + n / 2) / n;
+        t.gpu_temp = (g + n / 2) / n;
         t.cpu_rpm = self.rpm[0];
         t.gpu_rpm = self.rpm[1];
         t.on_ac = self.on_ac.unwrap_or(true);
@@ -533,7 +542,7 @@ impl Core {
         }
         if eff.fan == FanKind::AutoPlus && !self.fans.knows(eff.power, self.smoothed) {
             t.notes
-                .push("Auto+ is still learning this temperature: curve + boost for now".into());
+                .push("Auto+ is learning this temperature: the fans run Auto for now".into());
         }
         drop(sh);
         state::repaint();
@@ -564,9 +573,10 @@ impl Core {
         // fans turned out not to follow duty writes.
         let sensor_lost = eff.fan.is_steered() && self.sensor_fail >= 3;
         let not_obeyed = eff.fan == FanKind::AutoPlus && self.fans.ignored;
+        let learning = eff.fan == FanKind::AutoPlus && !self.fans.knows(eff.power, self.smoothed);
         let hw = if self.fans.guard {
             FanHw::Max
-        } else if sensor_lost || not_obeyed {
+        } else if sensor_lost || not_obeyed || learning {
             FanHw::Auto
         } else {
             match eff.fan {
@@ -582,10 +592,13 @@ impl Core {
                 eff.fan.name(),
                 if self.fans.guard { " (heat guard)" } else { "" }
             ));
+            if hw == FanHw::Auto {
+                self.fans.enter_auto();
+            }
             self.applied.fan_hw = Some(hw);
             self.applied.duty = None;
         }
-        if hw == FanHw::Auto && eff.fan == FanKind::Auto {
+        if hw == FanHw::Auto && (eff.fan == FanKind::Auto || learning) {
             self.fans
                 .learn(eff.power, self.temps[0].max(self.temps[1]), self.rpm);
         }
@@ -648,12 +661,22 @@ impl Core {
             self.applied.usb_charging = Some(level);
             state::shared().caps.usb_charging = Some(level);
         }
-        if let Some(on) = self.s.boot_effect
-            && self.applied.boot_effect != Some(on)
-            && self.acer.set_boot_effect(on)
+        // The firmware's boot animation and chime are always off: the switch for them is gone.
+        if self.applied.boot_effect == Some(true) && self.acer.set_boot_effect(false) {
+            crate::diag::log("Boot animation and sound off");
+            self.applied.boot_effect = Some(false);
+        }
+        if let Some(on) = self.s.fast_boot
+            && self.applied.fast_boot != Some(on)
         {
-            self.applied.boot_effect = Some(on);
-            state::shared().caps.boot_effect = Some(on);
+            let ok = sys::set_fast_boot(on);
+            crate::diag::log(format!(
+                "Fast boot {}: {}",
+                if on { "on" } else { "off" },
+                if ok { "done" } else { "failed" }
+            ));
+            self.applied.fast_boot = Some(on);
+            state::shared().caps.fast_boot = Some(sys::fast_boot());
         }
         if let Some(on) = self.s.overdrive
             && self.applied.overdrive != Some(on)
