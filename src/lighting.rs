@@ -15,8 +15,8 @@ pub struct Moment {
     pub power: u8,
 }
 
-/// Reports per device: keyboard, lid logo, mode key. An empty list leaves that device alone.
-pub fn reports(l: &Lighting, m: &Moment) -> [Vec<Report>; 3] {
+/// Reports per device: keyboard, lid logo, mode key, the rest. An empty list leaves that device alone.
+pub fn reports(l: &Lighting, m: &Moment) -> [Vec<Report>; 4] {
     let bri = ((l.brightness as f32) * m.level).round() as u8;
     let dark = bri == 0;
     let zones: [Rgb; 4] = match (m.color, m.effect) {
@@ -80,12 +80,20 @@ pub fn reports(l: &Lighting, m: &Moment) -> [Vec<Report>; 3] {
 
     let key_bri = (100.0 * m.level).round() as u8;
     let mode_key = if !l.mode_key_shows_power || key_bri == 0 {
-        off(ene::MODE_KEY, 1)
+        ene::MODE_KEYS.iter().flat_map(|&d| off(d, 1)).collect()
     } else {
-        vec![solid(ene::MODE_KEY, power_color(m.power), key_bri, 1)]
+        ene::MODE_KEYS
+            .iter()
+            .map(|&d| solid(d, power_color(m.power), key_bri, 1))
+            .collect()
     };
 
-    [keyboard, logo, mode_key]
+    let others = ene::OTHERS
+        .iter()
+        .flat_map(|&d| off(d, ene::KEYBOARD_ZONES))
+        .collect();
+
+    [keyboard, logo, mode_key, others]
 }
 
 /// Dark: black at brightness 1, then black at brightness 0. The keyboard went dark only with black (kbrgb

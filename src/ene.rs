@@ -23,7 +23,11 @@ use windows::core::{GUID, PCWSTR};
 
 pub const KEYBOARD: u8 = 0x21;
 pub const LID_LOGO: u8 = 0x83;
-pub const MODE_KEY: u8 = 0x65;
+/// The extra key above the keyboard: 0x65 alone left it lit on the PHN16-73, black to every selector
+/// Acer's driver knows put it out, so it is driven on both key selectors.
+pub const MODE_KEYS: [u8; 2] = [0x64, 0x65];
+/// Selectors Acer's driver knows for parts other models have (keyboard variants, light bars). Held dark.
+pub const OTHERS: [u8; 7] = [0x20, 0x22, 0x23, 0x24, 0x25, 0x80, 0x84];
 
 pub const KEYBOARD_ZONES: u16 = 0x0F;
 

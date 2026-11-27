@@ -32,7 +32,7 @@ struct Applied {
     fast_boot: Option<bool>,
     overdrive: Option<bool>,
     turbo: Option<bool>,
-    lights: [Option<Vec<Report>>; 3],
+    lights: [Option<Vec<Report>>; 4],
 }
 
 struct Effective {
@@ -65,8 +65,8 @@ struct Core {
     fans_save_at: Instant,
     sensor_fail: u32,
     fan_test: Option<FanTest>,
-    light_fails: [u32; 3],
-    dead_lights: [bool; 3],
+    light_fails: [u32; 4],
+    dead_lights: [bool; 4],
     /// The fan mode that ran last tick (after night and game), to reset Auto+ when it changes.
     last_fan: Option<FanKind>,
     gpu_users: Option<crate::gpu::GpuUsers>,
@@ -134,8 +134,8 @@ impl Core {
             fans_save_at: Instant::now(),
             sensor_fail: 0,
             fan_test: None,
-            light_fails: [0; 3],
-            dead_lights: [false; 3],
+            light_fails: [0; 4],
+            dead_lights: [false; 4],
             last_fan: None,
             gpu_users: None,
             gpu_users_tried: false,
@@ -401,8 +401,8 @@ impl Core {
             self.applied = Applied::default();
             self.fans.reset_duty();
             self.last_tele = None;
-            self.light_fails = [0; 3];
-            self.dead_lights = [false; 3];
+            self.light_fails = [0; 4];
+            self.dead_lights = [false; 4];
         }
         self.last_wall = now_wall;
 
@@ -868,7 +868,7 @@ impl Core {
             power: eff.power,
         };
         let wanted = lighting::reports(l, &moment);
-        let mut failed = [false; 3];
+        let mut failed = [false; 4];
         for (i, list) in wanted.into_iter().enumerate() {
             if list.is_empty()
                 || self.dead_lights[i]
