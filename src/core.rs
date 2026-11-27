@@ -76,6 +76,10 @@ struct Core {
     screen_off: Option<Instant>,
     /// Input tick when the display went off; any newer input means the user is back.
     screen_off_input: Option<u32>,
+    /// The firmware lights the extra key again when the panel goes to brightness 0 and back, behind the
+    /// cache's back: its state is resent every 0.5 s while dark and until this moment after.
+    key_resend_until: Option<Instant>,
+    last_key_resend: Instant,
 }
 
 /// Custom duty 20% then 100%, 12 s each, to see whether the fans follow duty writes at all.
@@ -142,6 +146,8 @@ impl Core {
             last_gpu_poll: None,
             screen_off: None,
             screen_off_input: None,
+            key_resend_until: None,
+            last_key_resend: Instant::now(),
         }
     }
 
@@ -737,6 +743,7 @@ impl Core {
             self.acer.set_brightness(b);
         }
         sys::keep_awake(false);
+        self.key_resend_until = Some(Instant::now() + Duration::from_secs(3));
         self.screen_off = None;
         self.screen_off_input = None;
         state::shared().tele.screen_off = false;
@@ -845,6 +852,13 @@ impl Core {
     }
 
     fn apply_lighting(&mut self) {
+        let now = Instant::now();
+        let resend =
+            self.screen_off_input.is_some() || self.key_resend_until.is_some_and(|t| now < t);
+        if resend && now - self.last_key_resend >= Duration::from_millis(500) {
+            self.last_key_resend = now;
+            self.applied.lights[2] = None;
+        }
         let Some(ene) = &self.ene else { return };
         let eff = self.effective();
         let l = &self.s.lighting;
