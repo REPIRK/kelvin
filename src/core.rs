@@ -127,7 +127,9 @@ impl Core {
             last_games: None,
             last_wall: SystemTime::now(),
             game: None,
-            level: 1.0,
+            // From 0: lights come on at once but fade out, so a start at 1 with the lights off lit the
+            // keyboard and the mode key for a second after every logon.
+            level: 0.0,
             save_due: None,
             fans_save_at: Instant::now(),
             sensor_fail: 0,
@@ -152,6 +154,9 @@ impl Core {
         }
         if crate::dark::taskbar_left_hidden() {
             crate::dark::taskbars(true);
+        }
+        if crate::dark::cursor_left_hidden() {
+            crate::dark::cursor(true);
         }
         let boot = if acer {
             self.acer.get_boot_effect()
@@ -713,6 +718,7 @@ impl Core {
                 }
                 crate::dark::show_overlay();
                 crate::dark::taskbars(false);
+                crate::dark::cursor(false);
                 sys::keep_awake(true);
                 self.screen_off_input = Some(sys::last_input_tick());
                 state::shared().tele.screen_off = true;
@@ -726,6 +732,7 @@ impl Core {
     fn end_dark(&mut self) {
         crate::dark::hide_overlay();
         crate::dark::taskbars(true);
+        crate::dark::cursor(true);
         if let Some(b) = crate::dark::take_saved_brightness() {
             self.acer.set_brightness(b);
         }

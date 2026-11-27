@@ -135,6 +135,47 @@ pub fn taskbars(visible: bool) {
     }
 }
 
+/// Blanks every system cursor while dark: the cursor is drawn above any window, so the overlay cannot hide
+/// it. SPI_SETCURSORS reloads the user's own scheme. A marker on disk, as for the taskbar, undoes a crash.
+pub fn cursor(visible: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateCursor, SPI_SETCURSORS, SYSTEM_CURSOR_ID, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        SetSystemCursor, SystemParametersInfoW,
+    };
+    let marker = data_dir().join("cursor_hidden");
+    unsafe {
+        if visible {
+            let _ = SystemParametersInfoW(
+                SPI_SETCURSORS,
+                0,
+                None,
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+            let _ = std::fs::remove_file(marker);
+            return;
+        }
+        let _ = std::fs::write(&marker, "");
+        let module = GetModuleHandleW(None).ok().map(|m| m.into());
+        // 32x32 monochrome: AND all ones and XOR all zeros leave the screen as it is.
+        let and = [0xFFu8; 128];
+        let xor = [0u8; 128];
+        for id in [
+            32512, 32513, 32514, 32515, 32516, 32642, 32643, 32644, 32645, 32646, 32648, 32649,
+            32650, 32651, 32671, 32672,
+        ] {
+            // SetSystemCursor takes the handle over, so each id gets one of its own.
+            if let Ok(c) = CreateCursor(module, 0, 0, 32, 32, and.as_ptr() as _, xor.as_ptr() as _)
+            {
+                let _ = SetSystemCursor(c, SYSTEM_CURSOR_ID(id));
+            }
+        }
+    }
+}
+
+pub fn cursor_left_hidden() -> bool {
+    data_dir().join("cursor_hidden").exists()
+}
+
 /// True when a previous run hid the taskbar and did not show it again.
 pub fn taskbar_left_hidden() -> bool {
     data_dir().join("taskbar_hidden").exists()
