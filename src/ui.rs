@@ -1003,8 +1003,24 @@ impl App {
         rule(ui);
         heading(ui, "App");
         switch(ui, &mut s.start_with_windows, "Start with Windows");
-        if s.start_with_windows && caps.startup == Some(false) {
-            note(ui, "The logon task could not be created.");
+        if s.start_with_windows && caps.startup_other_path {
+            ui.horizontal(|ui| {
+                note(ui, "Logon task points to another copy of Kelvin.");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Point to this exe").clicked() {
+                        state::send(Cmd::UpdateStartupPath);
+                    }
+                });
+            });
+        } else if s.start_with_windows && caps.startup == Some(false) {
+            ui.horizontal(|ui| {
+                note(ui, "Logon task is not set for this exe.");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Enable now").clicked() {
+                        state::send(Cmd::UpdateStartupPath);
+                    }
+                });
+            });
         }
         switch(ui, &mut s.hotkeys, "Shortcuts");
         if s.hotkeys {

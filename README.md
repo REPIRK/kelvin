@@ -25,7 +25,7 @@ firmware interfaces may work; reports are welcome.
 - Night schedule, Game Sync (settings while a game runs), refresh rate.
 - The PredatorSense key opens Kelvin (configurable, with 1-click *Detect* for any Acer model across Raw Input, HID and WMI); the Mode / Turbo key and Ctrl+Alt+P cycle power modes; Ctrl+Alt+F fans, L light, O window, with a minimalist on-screen toast.
 - Screen off (Ctrl+Alt+D, tray or a button): brightness 0 under a black overlay. Music, downloads and games keep running and rendering, and the laptop does not sleep (a real display power-off puts Modern Standby laptops to sleep). Any key or mouse move brings it back.
-- Temperature in the tray icon. Starts with Windows, hidden in the tray.
+- Temperature in the tray icon. Optional Start with Windows, hidden in the tray.
 
 ## Install
 

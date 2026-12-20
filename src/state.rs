@@ -53,6 +53,8 @@ pub struct Caps {
     pub usb_charging: Option<u8>,
     pub max_hz: u32,
     pub startup: Option<bool>,
+    /// True when a Kelvin logon task exists but points to a different exe path.
+    pub startup_other_path: bool,
     pub error: Option<String>,
     /// Other programs that also drive the fans and lighting: (pid, exe path).
     pub rivals: Vec<(u32, String)>,
@@ -104,6 +106,8 @@ pub enum Cmd {
     PreferIntegrated(String),
     /// End the programs in `Caps::rivals`.
     CloseRivals,
+    /// Explicitly point the logon task to this exe (user-initiated only).
+    UpdateStartupPath,
     /// Restore fans and save; the sender is answered when done.
     Shutdown(Sender<()>),
 }

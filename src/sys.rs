@@ -277,14 +277,6 @@ pub fn set_hz(hz: u32) -> bool {
 
 const TASK: &str = "Kelvin";
 
-fn schtasks(args: &[&str]) -> Option<std::process::Output> {
-    Command::new("schtasks.exe")
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()
-}
-
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -293,62 +285,66 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn decode_schtasks_xml(bytes: &[u8]) -> String {
-    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        let u16s: Vec<u16> = rest
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| u16::from_le_bytes(c))
-            .collect();
-        return String::from_utf16_lossy(&u16s);
-    }
-    // Heuristic: UTF-16LE without BOM has NULs in odd positions on ASCII XML headers (`<\0?\0x\0m\0l`).
-    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) && bytes[1] == 0 && bytes[3] == 0 {
-        let u16s: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| u16::from_le_bytes(c))
-            .collect();
-        return String::from_utf16_lossy(&u16s);
-    }
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
-fn xml_points_to_exe(bytes: &[u8], exe: &str) -> bool {
-    let xml = decode_schtasks_xml(bytes).to_lowercase();
+fn xml_text_points_to_exe(xml: &str, exe: &str) -> bool {
+    let lower = xml.to_lowercase();
     let raw = exe.to_lowercase();
     let esc = xml_escape(&raw);
-    xml.contains(&raw) || xml.contains(&esc)
+    lower.contains(&raw) || lower.contains(&esc)
 }
 
-/// The logon task (shared name with the C# app it replaces) and whether it starts this exe.
-pub fn startup_state() -> (bool, bool) {
-    match schtasks(&["/Query", "/TN", TASK, "/XML"]) {
-        Some(o) if o.status.success() => {
-            let exe = std::env::current_exe()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            (true, xml_points_to_exe(&o.stdout, &exe))
-        }
-        _ => (false, false),
+fn task_root_folder() -> Option<windows::Win32::System::TaskScheduler::ITaskFolder> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler};
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::core::BSTR;
+
+    crate::wmi::init_com();
+    unsafe {
+        let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER).ok()?;
+        let empty = VARIANT::default();
+        svc.Connect(&empty, &empty, &empty, &empty).ok()?;
+        svc.GetFolder(&BSTR::from("\\")).ok()
     }
 }
 
-/// The logon task of the app this one replaces (Predator Control, C# and the Rust build before its
-/// rename). Two apps starting at logon would fight over the fans.
-pub fn remove_legacy_task() -> bool {
-    let exists =
-        schtasks(&["/Query", "/TN", "PredatorControl"]).is_some_and(|o| o.status.success());
-    exists
-        && schtasks(&["/Delete", "/TN", "PredatorControl", "/F"])
-            .is_some_and(|o| o.status.success())
+/// Read-only check of the logon task: `(exists, points_to_this_exe)`.
+pub fn startup_state() -> (bool, bool) {
+    use windows::core::BSTR;
+
+    let Some(root) = task_root_folder() else {
+        return (false, false);
+    };
+    let task = match unsafe { root.GetTask(&BSTR::from(TASK)) } {
+        Ok(t) => t,
+        Err(_) => return (false, false),
+    };
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ours = unsafe { task.Xml() }
+        .map(|b| xml_text_points_to_exe(&b.to_string(), &exe))
+        .unwrap_or(false);
+    (true, ours)
 }
 
+/// Registers or deletes the logon task via the native Windows Task Scheduler COM API.
+/// Only called on explicit user action (never automatically on startup).
 pub fn set_startup(enable: bool) -> bool {
+    use windows::Win32::System::TaskScheduler::{
+        TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN,
+    };
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::core::BSTR;
+
+    let Some(root) = task_root_folder() else {
+        return false;
+    };
     if !enable {
-        return schtasks(&["/Delete", "/TN", TASK, "/F"]).is_some_and(|o| o.status.success());
+        let name = BSTR::from(TASK);
+        return match unsafe { root.DeleteTask(&name, 0) } {
+            Ok(()) => true,
+            Err(_) => !startup_state().0,
+        };
     }
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
@@ -383,25 +379,19 @@ pub fn set_startup(enable: bool) -> bool {
         user = xml_escape(&user),
         exe = xml_escape(&exe)
     );
-    let path = crate::settings::data_dir().join("KelvinStartup.xml");
-    let mut bytes = vec![0xFF, 0xFE];
-    for u in xml.encode_utf16() {
-        bytes.extend_from_slice(&u.to_le_bytes());
+    let empty = VARIANT::default();
+    unsafe {
+        root.RegisterTask(
+            &BSTR::from(TASK),
+            &BSTR::from(xml),
+            TASK_CREATE_OR_UPDATE.0,
+            &empty,
+            &empty,
+            TASK_LOGON_INTERACTIVE_TOKEN,
+            &empty,
+        )
+        .is_ok()
     }
-    if std::fs::write(&path, bytes).is_err() {
-        return false;
-    }
-    let ok = schtasks(&[
-        "/Create",
-        "/TN",
-        TASK,
-        "/XML",
-        &path.to_string_lossy(),
-        "/F",
-    ])
-    .is_some_and(|o| o.status.success());
-    let _ = std::fs::remove_file(&path);
-    ok
 }
 
 /// Executable names of processes that own a visible top-level window (the Game Sync picker).
@@ -565,23 +555,18 @@ pub fn keep_awake(on: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::xml_points_to_exe;
+    use super::xml_text_points_to_exe;
 
     #[test]
-    fn schtasks_xml_handles_utf16le_cyrillic_and_ampersand() {
+    fn task_xml_handles_cyrillic_and_ampersand() {
         let exe = r"C:\Users\Иван\AppData\R&D\Kelvin.exe";
         let xml = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task><Command>{}</Command></Task>",
             r"C:\Users\Иван\AppData\R&amp;D\Kelvin.exe"
         );
-        let mut utf16le = vec![0xFFu8, 0xFE];
-        for u in xml.encode_utf16() {
-            utf16le.extend_from_slice(&u.to_le_bytes());
-        }
-        assert!(xml_points_to_exe(&utf16le, exe));
-        assert!(xml_points_to_exe(xml.as_bytes(), exe));
-        assert!(!xml_points_to_exe(
-            b"<Task><Command>C:\\Other\\Kelvin.exe</Command></Task>",
+        assert!(xml_text_points_to_exe(&xml, exe));
+        assert!(!xml_text_points_to_exe(
+            "<Task><Command>C:\\Other\\Kelvin.exe</Command></Task>",
             exe
         ));
     }

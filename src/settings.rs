@@ -394,7 +394,7 @@ impl Default for Settings {
             battery_60hz: true,
             overdrive: None,
             gpu_undervolt_sync: true,
-            start_with_windows: true,
+            start_with_windows: false,
             hotkeys: true,
             games_enabled: false,
             games: Vec::new(),

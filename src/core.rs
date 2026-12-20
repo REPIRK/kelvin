@@ -301,15 +301,14 @@ impl Core {
         {
             state::log(format!("Firmware profile at start: {}", power::name(p)));
         }
-        let want_startup = self.s.start_with_windows;
         let _ = std::thread::Builder::new()
-            .name("startup-sync".into())
+            .name("startup-check".into())
             .spawn(move || {
-                if sys::remove_legacy_task() {
-                    state::log("Removed the old PredatorControl logon task");
-                }
-                let ours = sync_startup(want_startup);
-                state::shared().caps.startup = Some(ours);
+                let (exists, ours) = sys::startup_state();
+                let mut sh = state::shared();
+                sh.caps.startup = Some(ours);
+                sh.caps.startup_other_path = exists && !ours;
+                drop(sh);
                 state::repaint();
             });
         let rivals = sys::rivals();
@@ -400,8 +399,11 @@ impl Core {
                     let _ = std::thread::Builder::new()
                         .name("startup-sync".into())
                         .spawn(move || {
-                            let ours = sync_startup(want);
-                            state::shared().caps.startup = Some(ours);
+                            let (exists, ours) = sync_startup(want);
+                            let mut sh = state::shared();
+                            sh.caps.startup = Some(ours);
+                            sh.caps.startup_other_path = exists && !ours;
+                            drop(sh);
                             state::repaint();
                         });
                 }
@@ -505,6 +507,18 @@ impl Core {
                 self.light_key = None;
                 self.fans.reset_duty();
                 state::shared().caps.rivals = sys::rivals();
+            }
+            Cmd::UpdateStartupPath => {
+                let _ = std::thread::Builder::new()
+                    .name("startup-sync".into())
+                    .spawn(move || {
+                        let (exists, ours) = sync_startup(true);
+                        let mut sh = state::shared();
+                        sh.caps.startup = Some(ours);
+                        sh.caps.startup_other_path = exists && !ours;
+                        drop(sh);
+                        state::repaint();
+                    });
             }
             Cmd::Shutdown(ack) => {
                 self.shutdown();
@@ -1309,23 +1323,22 @@ impl Core {
     }
 }
 
-/// Keeps the logon task in line with the setting: created or repointed at this exe when on (the exe may
-/// have moved, or the task may still start the C# app this replaces), removed when off. Returns whether
-/// the task now starts this exe.
-fn sync_startup(want: bool) -> bool {
+/// Updates the logon task on explicit user action (toggle or "Point to this exe").
+/// Returns `(exists, points_to_this_exe)`.
+fn sync_startup(want: bool) -> (bool, bool) {
     let (exists, ours) = sys::startup_state();
     if want && !ours {
         if sys::set_startup(true) {
             state::log("Start with Windows: logon task set to this exe");
-            return sys::startup_state().1;
+            return sys::startup_state();
         }
         state::log("Could not create the logon task");
-        return false;
-    } else if !want && exists && ours {
+        return sys::startup_state();
+    } else if !want && exists {
         if sys::set_startup(false) {
-            return false;
+            return (false, false);
         }
-        return sys::startup_state().1;
+        return sys::startup_state();
     }
-    ours
+    (exists, ours)
 }
