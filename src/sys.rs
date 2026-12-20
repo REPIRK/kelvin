@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::Command;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND};
@@ -307,8 +308,50 @@ fn task_root_folder() -> Option<windows::Win32::System::TaskScheduler::ITaskFold
     }
 }
 
-/// Read-only check of the logon task: `(exists, points_to_this_exe)`.
-pub fn startup_state() -> (bool, bool) {
+/// True when `path` looks like a transient folder (`Downloads` or `Temp`).
+pub fn is_transient_path(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    lower.contains("\\downloads\\")
+        || lower.contains("\\appdata\\local\\temp\\")
+        || lower.contains("\\windows\\temp\\")
+}
+
+pub fn running_from_transient_dir() -> bool {
+    std::env::current_exe()
+        .map(|p| is_transient_path(&p.to_string_lossy()))
+        .unwrap_or(false)
+}
+
+/// Standard per-user permanent location: `%LOCALAPPDATA%\Programs\Kelvin\Kelvin.exe`.
+pub fn programs_exe_path() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        PathBuf::from(local)
+            .join("Programs")
+            .join("Kelvin")
+            .join("Kelvin.exe")
+    } else {
+        crate::settings::data_dir().join("Kelvin.exe")
+    }
+}
+
+/// Copies the current executable to `%LOCALAPPDATA%\Programs\Kelvin\Kelvin.exe`.
+pub fn install_to_programs() -> Result<PathBuf, String> {
+    let src = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let dest = programs_exe_path();
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
+    }
+    let same = src
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&dest.to_string_lossy());
+    if !same {
+        std::fs::copy(&src, &dest).map_err(|e| format!("copy to {}: {e}", dest.display()))?;
+    }
+    Ok(dest)
+}
+
+/// Read-only check of the logon task against a specific exe path: `(exists, points_to_target)`.
+pub fn startup_state_for(target_exe: &str) -> (bool, bool) {
     use windows::core::BSTR;
 
     let Some(root) = task_root_folder() else {
@@ -318,18 +361,23 @@ pub fn startup_state() -> (bool, bool) {
         Ok(t) => t,
         Err(_) => return (false, false),
     };
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
     let ours = unsafe { task.Xml() }
-        .map(|b| xml_text_points_to_exe(&b.to_string(), &exe))
+        .map(|b| xml_text_points_to_exe(&b.to_string(), target_exe))
         .unwrap_or(false);
     (true, ours)
 }
 
+/// Read-only check of the logon task: `(exists, points_to_this_exe)`.
+pub fn startup_state() -> (bool, bool) {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    startup_state_for(&exe)
+}
+
 /// Registers or deletes the logon task via the native Windows Task Scheduler COM API.
 /// Only called on explicit user action (never automatically on startup).
-pub fn set_startup(enable: bool) -> bool {
+pub fn set_startup_for(enable: bool, target_exe: Option<&str>) -> bool {
     use windows::Win32::System::TaskScheduler::{
         TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN,
     };
@@ -346,9 +394,12 @@ pub fn set_startup(enable: bool) -> bool {
             Err(_) => !startup_state().0,
         };
     }
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let exe = match target_exe {
+        Some(p) => p.to_string(),
+        None => std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    };
     let user = std::env::var("USERDOMAIN")
         .map(|d| format!("{d}\\{}", std::env::var("USERNAME").unwrap_or_default()))
         .unwrap_or_default();
@@ -392,6 +443,10 @@ pub fn set_startup(enable: bool) -> bool {
         )
         .is_ok()
     }
+}
+
+pub fn set_startup(enable: bool) -> bool {
+    set_startup_for(enable, None)
 }
 
 /// Executable names of processes that own a visible top-level window (the Game Sync picker).
@@ -555,7 +610,7 @@ pub fn keep_awake(on: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::xml_text_points_to_exe;
+    use super::{is_transient_path, xml_text_points_to_exe};
 
     #[test]
     fn task_xml_handles_cyrillic_and_ampersand() {
@@ -569,5 +624,13 @@ mod tests {
             "<Task><Command>C:\\Other\\Kelvin.exe</Command></Task>",
             exe
         ));
+    }
+
+    #[test]
+    fn transient_path_detects_downloads_and_temp() {
+        assert!(is_transient_path(r"C:\Users\Alex\Downloads\Kelvin.exe"));
+        assert!(is_transient_path(r"C:\Users\Alex\AppData\Local\Temp\Kelvin.exe"));
+        assert!(!is_transient_path(r"C:\Users\Alex\AppData\Local\Programs\Kelvin\Kelvin.exe"));
+        assert!(!is_transient_path(r"C:\Program Files\Kelvin\Kelvin.exe"));
     }
 }

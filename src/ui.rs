@@ -496,6 +496,41 @@ impl App {
             ui.label(RichText::new("Acer firmware interface not found").strong());
             note(ui, caps.error.clone().unwrap_or_default());
         }
+        if !s.startup_prompt_dismissed
+            && !s.start_with_windows
+            && caps.startup == Some(false)
+            && !caps.startup_other_path
+        {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if caps.in_transient_dir {
+                    note(ui, "Start with Windows? (in Downloads)");
+                } else {
+                    note(ui, "Start Kelvin with Windows?");
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Hide").clicked() {
+                        s.startup_prompt_dismissed = true;
+                    }
+                    if caps.in_transient_dir {
+                        if ui
+                            .small_button("Install & enable")
+                            .on_hover_text(
+                                "Copies Kelvin.exe to AppData\\Local\\Programs\\Kelvin and starts it at logon",
+                            )
+                            .clicked()
+                        {
+                            s.startup_prompt_dismissed = true;
+                            state::send(Cmd::InstallAndEnableStartup);
+                        }
+                    } else if ui.small_button("Enable").clicked() {
+                        s.startup_prompt_dismissed = true;
+                        s.start_with_windows = true;
+                    }
+                });
+            });
+            rule(ui);
+        }
 
         // Temperatures: the one large readout. A click shows the last ten minutes.
         ui.add_space(8.0);
@@ -1003,11 +1038,17 @@ impl App {
         rule(ui);
         heading(ui, "App");
         switch(ui, &mut s.start_with_windows, "Start with Windows");
-        if s.start_with_windows && caps.startup_other_path {
+        if let Some(path) = &caps.startup_installed_path {
+            note(ui, format!("Starts from {path}"));
+        } else if s.start_with_windows && caps.startup_other_path {
             ui.horizontal(|ui| {
                 note(ui, "Logon task points to another copy of Kelvin.");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Point to this exe").clicked() {
+                    if caps.in_transient_dir {
+                        if ui.small_button("Install & update").clicked() {
+                            state::send(Cmd::InstallAndEnableStartup);
+                        }
+                    } else if ui.small_button("Point to this exe").clicked() {
                         state::send(Cmd::UpdateStartupPath);
                     }
                 });
@@ -1016,7 +1057,11 @@ impl App {
             ui.horizontal(|ui| {
                 note(ui, "Logon task is not set for this exe.");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Enable now").clicked() {
+                    if caps.in_transient_dir {
+                        if ui.small_button("Install & enable").clicked() {
+                            state::send(Cmd::InstallAndEnableStartup);
+                        }
+                    } else if ui.small_button("Enable now").clicked() {
                         state::send(Cmd::UpdateStartupPath);
                     }
                 });

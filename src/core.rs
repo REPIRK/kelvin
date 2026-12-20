@@ -327,6 +327,7 @@ impl Core {
         let max_hz = sys::max_hz();
         sh.caps.max_hz = max_hz;
         sh.caps.startup = None;
+        sh.caps.in_transient_dir = sys::running_from_transient_dir();
         // Keep settings.refresh_max as the single source of truth so restarts after temporary
         // 60 Hz overrides restore the user's preferred refresh rate.
         let at_max = sys::current_hz() >= max_hz;
@@ -516,8 +517,51 @@ impl Core {
                         let mut sh = state::shared();
                         sh.caps.startup = Some(ours);
                         sh.caps.startup_other_path = exists && !ours;
+                        sh.caps.startup_installed_path = None;
                         drop(sh);
                         state::repaint();
+                    });
+            }
+            Cmd::InstallAndEnableStartup => {
+                // Set `start_with_windows` here first so SettingsChanged does not race and point
+                // the logon task to the Downloads/Temp path.
+                self.s.start_with_windows = true;
+                self.s.startup_prompt_dismissed = true;
+                state::update(|s| {
+                    s.start_with_windows = true;
+                    s.startup_prompt_dismissed = true;
+                });
+                self.s_version = state::shared().version;
+                let _ = std::thread::Builder::new()
+                    .name("startup-install".into())
+                    .spawn(move || match sys::install_to_programs() {
+                        Ok(dest) => {
+                            let dest_str = dest.to_string_lossy().into_owned();
+                            let ok = sys::set_startup_for(true, Some(&dest_str));
+                            let (exists, ours) = sys::startup_state_for(&dest_str);
+                            let msg = if ok && ours {
+                                format!("Start with Windows: installed to {dest_str}")
+                            } else {
+                                format!("Installed to {dest_str}, but could not create logon task")
+                            };
+                            state::log(msg.clone());
+                            crate::diag::log(msg);
+                            let mut sh = state::shared();
+                            sh.caps.startup = Some(ours);
+                            sh.caps.startup_other_path = exists && !ours;
+                            sh.caps.startup_installed_path = ours.then_some(dest_str);
+                            drop(sh);
+                            state::repaint();
+                        }
+                        Err(e) => {
+                            let msg = format!("Could not install Kelvin for startup: {e}");
+                            state::log(msg.clone());
+                            crate::diag::log(msg);
+                            let mut sh = state::shared();
+                            sh.caps.startup = Some(false);
+                            drop(sh);
+                            state::repaint();
+                        }
                     });
             }
             Cmd::Shutdown(ack) => {

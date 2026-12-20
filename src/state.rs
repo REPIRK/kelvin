@@ -55,6 +55,10 @@ pub struct Caps {
     pub startup: Option<bool>,
     /// True when a Kelvin logon task exists but points to a different exe path.
     pub startup_other_path: bool,
+    /// True when this exe is running from Downloads or Temp.
+    pub in_transient_dir: bool,
+    /// Path installed into `%LOCALAPPDATA%\Programs\Kelvin\Kelvin.exe` this session.
+    pub startup_installed_path: Option<String>,
     pub error: Option<String>,
     /// Other programs that also drive the fans and lighting: (pid, exe path).
     pub rivals: Vec<(u32, String)>,
@@ -108,6 +112,8 @@ pub enum Cmd {
     CloseRivals,
     /// Explicitly point the logon task to this exe (user-initiated only).
     UpdateStartupPath,
+    /// Copy exe to `%LOCALAPPDATA%\Programs\Kelvin\Kelvin.exe` and enable logon task for it.
+    InstallAndEnableStartup,
     /// Restore fans and save; the sender is answered when done.
     Shutdown(Sender<()>),
 }
@@ -249,6 +255,7 @@ fn merge_settings_diff(dst: &mut Settings, before: &Settings, after: &Settings) 
         overdrive,
         gpu_undervolt_sync,
         start_with_windows,
+        startup_prompt_dismissed,
         hotkeys,
         games_enabled,
         games,

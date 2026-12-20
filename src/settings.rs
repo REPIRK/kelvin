@@ -328,6 +328,8 @@ pub struct Settings {
     pub gpu_undervolt_sync: bool,
     /// A logon task starts the app hidden in the tray; kept pointing at this exe.
     pub start_with_windows: bool,
+    /// User dismissed or completed the one-time "Start with Windows?" banner on Main.
+    pub startup_prompt_dismissed: bool,
     /// Ctrl+Alt+P / F / L / O.
     pub hotkeys: bool,
 
@@ -395,6 +397,7 @@ impl Default for Settings {
             overdrive: None,
             gpu_undervolt_sync: true,
             start_with_windows: false,
+            startup_prompt_dismissed: false,
             hotkeys: true,
             games_enabled: false,
             games: Vec::new(),
