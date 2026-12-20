@@ -1,9 +1,7 @@
 //! `cargo run --example keyled -- 64 80`: black at brightness 1 and 0 to the given device selectors (hex),
 //! to find which one lights a part.
 
-#[path = "../src/ene.rs"]
-#[allow(dead_code)]
-mod ene;
+use kelvin::ene;
 
 fn main() {
     let Some(e) = ene::Ene::open() else {

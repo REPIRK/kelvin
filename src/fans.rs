@@ -25,12 +25,14 @@ const MIN_TEMP: i32 = 25;
 const MAX_TEMP: i32 = 105;
 const BUCKETS: usize = (MAX_TEMP - MIN_TEMP + 1) as usize;
 const LEARN_RATE: f32 = 0.15;
-/// Ticks after entering Auto before learning: the fans are still coming down from a boost.
-const SETTLE_TICKS: u32 = 10;
+/// Seconds after entering Auto before learning: the fans are still coming down from a boost.
+const SETTLE_SECS: f32 = 20.0;
 /// Below this an Auto fan counts as stopped, and Auto+ stops it too.
 const STOPPED_RPM: f32 = 300.0;
-/// °C the smoothed temperature may fall per 2 s tick.
-const FALL_PER_TICK: f32 = 0.5;
+/// °C per second the smoothed temperature may fall.
+const FALL_PER_SEC: f32 = 0.25;
+const GUARD_ON_SECS: f32 = 10.0;
+const GUARD_OFF_SECS: f32 = 10.0;
 
 type Table = [Vec<Option<f32>>; 2];
 
@@ -43,12 +45,12 @@ struct Stored {
 pub struct Fans {
     tables: HashMap<u8, Table>,
     dirty: bool,
-    settle: u32,
+    settle_secs: f32,
     duty: [f32; 2],
     rpm_per_duty: [f32; 2],
     smoothed: Option<f32>,
-    hot_ticks: u32,
-    cool_ticks: u32,
+    hot_secs: f32,
+    cool_secs: f32,
     pub guard: bool,
     /// The fan test found that the fans do not follow duty writes: Auto+ hands over to Auto.
     pub ignored: bool,
@@ -76,12 +78,12 @@ impl Fans {
         Self {
             tables,
             dirty: false,
-            settle: SETTLE_TICKS,
+            settle_secs: SETTLE_SECS,
             duty: [-1.0; 2],
             rpm_per_duty: [55.0; 2],
             smoothed: None,
-            hot_ticks: 0,
-            cool_ticks: 0,
+            hot_secs: 0.0,
+            cool_secs: 0.0,
             guard: false,
             ignored: false,
         }
@@ -103,45 +105,48 @@ impl Fans {
                 .collect(),
         };
         if let Ok(json) = serde_json::to_string(&stored)
-            && std::fs::write(data_dir().join("fan_learning.json"), json).is_ok()
+            && crate::settings::atomic_write(&data_dir().join("fan_learning.json"), json).is_ok()
         {
             self.dirty = false;
         }
     }
 
-    /// Feeds one telemetry tick into the smoothed temperature and the guard. Returns the smoothed value.
-    pub fn observe(&mut self, temp: u32, guarded: bool) -> f32 {
+    /// Feeds one telemetry sample into the smoothed temperature and the guard. Returns the smoothed value.
+    pub fn observe(&mut self, temp: u32, guarded: bool, dt_secs: f32) -> f32 {
+        let dt = dt_secs.clamp(0.1, 10.0);
         let t = temp as f32;
         let s = match self.smoothed {
-            Some(prev) if t < prev => (prev - FALL_PER_TICK).max(t),
+            Some(prev) if t < prev => (prev - FALL_PER_SEC * dt).max(t),
             _ => t,
         };
         self.smoothed = Some(s);
 
-        if guarded && temp >= 95 {
-            self.hot_ticks += 1;
-            self.cool_ticks = 0;
-            if self.hot_ticks >= 5 {
+        if !guarded {
+            self.guard = false;
+            self.hot_secs = 0.0;
+            self.cool_secs = 0.0;
+        } else if temp >= 95 {
+            self.hot_secs += dt;
+            self.cool_secs = 0.0;
+            if self.hot_secs >= GUARD_ON_SECS {
                 self.guard = true;
             }
         } else if self.guard && temp <= 85 {
-            self.cool_ticks += 1;
-            self.hot_ticks = 0;
-            if self.cool_ticks >= 5 {
+            self.cool_secs += dt;
+            self.hot_secs = 0.0;
+            if self.cool_secs >= GUARD_OFF_SECS {
                 self.guard = false;
                 self.reset_duty();
             }
         } else {
-            self.hot_ticks = 0;
-        }
-        if !guarded {
-            self.guard = false;
+            self.hot_secs = 0.0;
+            self.cool_secs = 0.0;
         }
         s
     }
 
     pub fn enter_auto(&mut self) {
-        self.settle = SETTLE_TICKS;
+        self.settle_secs = SETTLE_SECS;
     }
 
     pub fn reset_duty(&mut self) {
@@ -154,12 +159,12 @@ impl Fans {
             .or_insert_with(|| [vec![None; BUCKETS], vec![None; BUCKETS]])
     }
 
-    pub fn learn(&mut self, power: u8, temp: u32, rpm: [u32; 2]) {
+    pub fn learn(&mut self, power: u8, temp: u32, rpm: [u32; 2], dt_secs: f32) {
         if temp == 0 {
             return;
         }
-        if self.settle > 0 {
-            self.settle -= 1;
+        if self.settle_secs > 0.0 {
+            self.settle_secs = (self.settle_secs - dt_secs.clamp(0.1, 10.0)).max(0.0);
             return;
         }
         let i = bucket(temp as f32);
@@ -194,12 +199,20 @@ impl Fans {
         };
         let mut out = [0u8; 2];
         for f in 0..2 {
-            out[f] = self.steer(f, autos[f], rpm[f] as f32, boost, fallback[f]);
+            out[f] = self.steer(f, autos[f], rpm[f] as f32, temp, boost, fallback[f]);
         }
         out
     }
 
-    fn steer(&mut self, f: usize, auto: Option<f32>, rpm: f32, boost: u8, fallback: u8) -> u8 {
+    fn steer(
+        &mut self,
+        f: usize,
+        auto: Option<f32>,
+        rpm: f32,
+        temp: f32,
+        boost: u8,
+        fallback: u8,
+    ) -> u8 {
         let Some(auto) = auto else {
             let open = (fallback as f32 + boost as f32).min(100.0);
             self.duty[f] = open;
@@ -215,10 +228,16 @@ impl Fans {
         } else {
             let error = target - rpm;
             // About 1% duty per 150 RPM of error per tick, limited so a bad reading cannot swing the fan.
-            // Up twice as fast as down: the firmware holds its own minimum when hot, which winds the duty down
-            // to the floor while the fan spins above target, and from there it must catch up a rising target.
-            // (That floor once read as "the fans ignore set speeds" and switched Auto+ off for the session.)
-            self.duty[f] = (self.duty[f] + (error / 150.0).clamp(-3.0, 6.0)).clamp(10.0, 100.0);
+            // Up twice as fast as down (or faster above 85 °C): the firmware holds its own minimum when
+            // hot, which winds the duty down while the fan spins above target, and from there it must
+            // catch up quickly on a sudden load.
+            let max_step = if temp >= 85.0 && error > 300.0 {
+                10.0
+            } else {
+                6.0
+            };
+            self.duty[f] =
+                (self.duty[f] + (error / 150.0).clamp(-3.0, max_step)).clamp(10.0, 100.0);
             if rpm > STOPPED_RPM && error.abs() < 200.0 {
                 self.rpm_per_duty[f] += (rpm / self.duty[f] - self.rpm_per_duty[f]) * 0.1;
             }
@@ -248,5 +267,57 @@ fn lookup(t: &[Option<f32>], temp: f32) -> Option<f32> {
         (Some(l), None) if i - l <= 8 => t[l],
         (None, Some(h)) if h - i <= 8 => t[h],
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fresh_fans() -> Fans {
+        Fans {
+            tables: HashMap::new(),
+            dirty: false,
+            settle_secs: 0.0,
+            duty: [-1.0; 2],
+            rpm_per_duty: [55.0; 2],
+            smoothed: None,
+            hot_secs: 0.0,
+            cool_secs: 0.0,
+            guard: false,
+            ignored: false,
+        }
+    }
+
+    #[test]
+    fn guard_uses_real_seconds_and_resets_cool_streak() {
+        let mut f = fresh_fans();
+        // 3s ticks: 4 ticks = 12s >= 10s triggers guard.
+        for _ in 0..3 {
+            f.observe(96, true, 3.0);
+            assert!(!f.guard);
+        }
+        f.observe(96, true, 3.0);
+        assert!(f.guard);
+
+        // Two cool ticks (6s), then a brief jump to 88°C must reset cool_secs!
+        f.observe(84, true, 3.0);
+        f.observe(84, true, 3.0);
+        assert!(f.guard);
+        f.observe(88, true, 3.0);
+        assert!(f.guard);
+        // Now 2 more cool ticks (6s) is NOT enough; needs full 10s again.
+        f.observe(84, true, 3.0);
+        f.observe(84, true, 3.0);
+        assert!(f.guard);
+        f.observe(84, true, 4.0);
+        assert!(!f.guard);
+    }
+
+    #[test]
+    fn smoothing_falls_by_elapsed_time() {
+        let mut f = fresh_fans();
+        assert_eq!(f.observe(80, false, 2.0), 80.0);
+        assert_eq!(f.observe(60, false, 4.0), 79.0); // 4s * 0.25°C/s = 1.0°C
     }
 }

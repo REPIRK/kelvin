@@ -21,7 +21,7 @@ fn run() {
                 .map(|e| (w, e))
         }) {
             Ok((_wmi, events)) => loop {
-                match wmi::next_event(&events, 1000, "EventDetail") {
+                match wmi::next_event(&events, 30_000, "EventDetail") {
                     Ok(Some(bytes)) => state::send(Cmd::FirmwareEvent(bytes)),
                     Ok(None) => {}
                     Err(_) => {

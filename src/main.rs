@@ -1,25 +1,8 @@
 #![windows_subsystem = "windows"]
 
-mod acer;
-mod core;
-mod dark;
-mod diag;
-mod ene;
-mod events;
-mod fans;
-mod gpu;
-mod lighting;
-mod settings;
-mod state;
-mod sys;
-mod tray;
-mod turbo;
-mod ui;
-mod window;
-mod wmi;
-
 use std::sync::mpsc;
 
+use kelvin::{acer, core, dark, diag, events, settings, state, tray, turbo, ui, window, wmi};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::w;
@@ -34,16 +17,22 @@ fn main() {
 
     std::panic::set_hook(Box::new(|info| {
         let _ = std::fs::write(settings::data_dir().join("crash.txt"), format!("{info}"));
+        dark::emergency_restore();
         // The fans may be in a mode only this app steers: give them back to the firmware.
         wmi::init_com();
-        acer::Acer::new().set_fan_behavior(acer::FanHw::Auto);
+        let mut ac = acer::Acer::new();
+        ac.set_fan_behavior(acer::FanHw::Auto);
+        if let Some(b) = dark::take_saved_brightness() {
+            ac.set_brightness(b);
+        }
+        turbo::restore();
     }));
 
     diag::log(format!("Start {}", env!("CARGO_PKG_VERSION")));
     let hidden = std::env::args().any(|a| a.eq_ignore_ascii_case("-hidden"));
     let (tx, rx) = mpsc::channel();
     state::init(settings::Settings::load(), tx);
-    state::shared().window_visible = !hidden;
+    state::init_window_visible(!hidden);
 
     std::thread::Builder::new()
         .name("hardware".into())

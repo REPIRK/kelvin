@@ -1,6 +1,6 @@
 [package]
 name = "kelvin"
-version = "2.1.0"
+version = "2.4.0"
 edition = "2024"
 description = "Fans, power modes and lighting for Acer Predator laptops: a PredatorSense replacement"
 repository = "https://github.com/REPIRK/kelvin"
@@ -42,6 +42,7 @@ features = [
     "Win32_System_Performance",
     "Win32_System_Registry",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
 ]
 

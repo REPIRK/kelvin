@@ -1,13 +1,19 @@
 //! State shared between the hardware thread (`core`), the window and the tray.
-//! Settings are changed only through [`update`], which wakes the hardware thread.
+//! Settings are changed only through [`update`] / [`update_from_ui`], which wake the hardware thread
+//! and the tray thread.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use crate::settings::Settings;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
+
+use crate::settings::{KeyTrigger, Settings};
 
 pub const HISTORY_LEN: usize = 300; // 10 minutes at one sample per 2 s
+pub const WM_APP_TRAY_SYNC: u32 = WM_APP + 1;
 
 #[derive(Clone, Copy, Default)]
 pub struct Sample {
@@ -31,6 +37,8 @@ pub struct Telemetry {
     /// Processes holding the NVIDIA GPU: (pid, exe name, full path, engine use %).
     pub rtx_apps: Vec<(u32, String, String, f64)>,
     pub turbo_off: bool,
+    pub power_tune: String,
+    pub gpu_uv_profile: Option<u8>,
     pub screen_off: bool,
 }
 
@@ -56,14 +64,36 @@ pub struct Caps {
     pub gpu_mode_next: Option<u8>,
     /// Acer's bitmask of offered GPU modes (bit 0 Optimus, 1 NVIDIA only, 2 automatic).
     pub gpu_modes: Option<u32>,
+    /// MSI Afterburner executable detected.
+    pub afterburner: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CaptureTarget {
+    PredatorSense,
+    Mode,
 }
 
 pub enum Cmd {
     SettingsChanged,
     /// Raw payload of an `AcerGenericEvent`.
     FirmwareEvent(Vec<u8>),
-    /// Display off (apps keep running, the machine stays awake) until the next input.
-    ScreenOff,
+    /// Hardware key trigger from Raw Input (keyboard scancode / HID) or normalized WMI.
+    KeyTrigger(KeyTrigger),
+    /// Asynchronous PDH/DXGI GPU-users monitor initialization completed.
+    GpuUsersReady(Option<crate::gpu::GpuUsers>),
+    /// Display dimmed (apps keep running, the machine stays awake) until user input.
+    ScreenOff {
+        from_hotkey: bool,
+    },
+    /// User woke the darkened display.
+    ScreenWake,
+    /// Windows power source changed (`PBT_APMPOWERSTATUSCHANGE`).
+    PowerStatusChanged,
+    /// System resumed from sleep (`PBT_APMRESUMEAUTOMATIC`).
+    ResumedFromSleep,
+    /// Main window became visible; refresh telemetry and GPU users at once.
+    WindowShown,
     /// Next power mode (mode key, hotkey).
     CyclePower,
     /// Custom duty 20% then 100%: do the fans follow duty writes?
@@ -87,13 +117,17 @@ pub struct Shared {
     /// Recent firmware events and notable actions, newest last.
     pub log: VecDeque<String>,
     pub window_visible: bool,
+    pub capturing_key: Option<CaptureTarget>,
 }
 
 static SHARED: OnceLock<Mutex<Shared>> = OnceLock::new();
 static CMD: OnceLock<Sender<Cmd>> = OnceLock::new();
 static CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
+static TRAY_TID: AtomicU32 = AtomicU32::new(0);
+static WINDOW_VISIBLE: AtomicBool = AtomicBool::new(false);
 
 pub fn init(settings: Settings, tx: Sender<Cmd>) {
+    WINDOW_VISIBLE.store(false, Ordering::Release);
     let _ = SHARED.set(Mutex::new(Shared {
         settings,
         version: 0,
@@ -102,8 +136,18 @@ pub fn init(settings: Settings, tx: Sender<Cmd>) {
         caps: Caps::default(),
         log: VecDeque::new(),
         window_visible: false,
+        capturing_key: None,
     }));
     let _ = CMD.set(tx);
+}
+
+pub fn init_window_visible(visible: bool) {
+    WINDOW_VISIBLE.store(visible, Ordering::Release);
+    shared().window_visible = visible;
+}
+
+pub fn is_window_visible() -> bool {
+    WINDOW_VISIBLE.load(Ordering::Acquire)
 }
 
 pub fn shared() -> MutexGuard<'static, Shared> {
@@ -120,7 +164,7 @@ pub fn send(cmd: Cmd) {
     }
 }
 
-/// Changes the settings and lets the hardware thread apply them.
+/// Changes the settings and lets the hardware and tray threads apply them.
 pub fn update(f: impl FnOnce(&mut Settings)) {
     {
         let mut s = shared();
@@ -132,7 +176,110 @@ pub fn update(f: impl FnOnce(&mut Settings)) {
         s.version += 1;
     }
     send(Cmd::SettingsChanged);
+    notify_tray();
     repaint();
+}
+
+/// Applies UI edits without clobbering concurrent updates from hotkeys, tray, or AC rules.
+pub fn update_from_ui(before: &Settings, after: Settings, start_version: u64) {
+    if &after == before {
+        return;
+    }
+    {
+        let mut s = shared();
+        if s.version == start_version {
+            s.settings = after;
+        } else {
+            merge_settings_diff(&mut s.settings, before, &after);
+        }
+        s.version += 1;
+    }
+    send(Cmd::SettingsChanged);
+    notify_tray();
+    repaint();
+}
+
+fn merge_settings_diff(dst: &mut Settings, before: &Settings, after: &Settings) {
+    macro_rules! sync_field {
+        ($($field:ident),+ $(,)?) => {
+            $(
+                if after.$field != before.$field {
+                    dst.$field = after.$field.clone();
+                }
+            )+
+        };
+    }
+    sync_field!(
+        power,
+        power_on_ac,
+        power_on_battery,
+        fan,
+        fan_on_ac,
+        fan_on_battery,
+        boost,
+        fixed_cpu,
+        fixed_gpu,
+        curve_cpu,
+        curve_gpu,
+        lighting,
+        saved_colors,
+        night,
+        refresh_max,
+        battery_limit,
+        usb_charging,
+        fast_boot,
+        key_cycles_power,
+        predatorsense_action,
+        mode_key_action,
+        custom_predatorsense_key,
+        custom_mode_key,
+        osd_enabled,
+        tray_shows_temp,
+        turbo_off_quiet,
+        turbo_off_battery,
+        tune_power_plan,
+        quiet_cpu_mhz,
+        quiet_fans_auto,
+        quiet_60hz,
+        battery_60hz,
+        overdrive,
+        gpu_undervolt_sync,
+        start_with_windows,
+        hotkeys,
+        games_enabled,
+        games,
+    );
+}
+
+pub fn set_window_visible(visible: bool) {
+    WINDOW_VISIBLE.store(visible, Ordering::Release);
+    let became_visible = {
+        let mut s = shared();
+        let prev = s.window_visible;
+        s.window_visible = visible;
+        !prev && visible
+    };
+    if became_visible {
+        send(Cmd::WindowShown);
+    }
+}
+
+pub fn start_key_capture(target: CaptureTarget) {
+    shared().capturing_key = Some(target);
+    crate::keys::set_capturing(true);
+    repaint();
+}
+
+pub fn cancel_key_capture() {
+    let was = shared().capturing_key.take().is_some();
+    crate::keys::set_capturing(false);
+    if was {
+        repaint();
+    }
+}
+
+pub fn capturing_key() -> Option<CaptureTarget> {
+    shared().capturing_key
 }
 
 pub fn log(line: impl Into<String>) {
@@ -149,7 +296,23 @@ pub fn set_ctx(ctx: eframe::egui::Context) {
 }
 
 pub fn repaint() {
+    if !is_window_visible() {
+        return;
+    }
     if let Some(ctx) = CTX.get() {
         ctx.request_repaint();
+    }
+}
+
+pub fn set_tray_thread(tid: u32) {
+    TRAY_TID.store(tid, Ordering::Release);
+}
+
+pub fn notify_tray() {
+    let tid = TRAY_TID.load(Ordering::Acquire);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_APP_TRAY_SYNC, WPARAM(0), LPARAM(0));
+        }
     }
 }

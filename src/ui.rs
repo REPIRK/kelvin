@@ -18,8 +18,10 @@ use eframe::egui::{
 
 use crate::acer::{USB_CHARGE_LEVELS, power};
 use crate::lighting::temp_color;
-use crate::settings::{Effect, FanKind, GameProfile, Rgb, Settings, default_curve};
-use crate::state::{self, Caps, Cmd, Sample, Telemetry};
+use crate::settings::{
+    Effect, FanKind, GameProfile, KeyAction, KeyTrigger, Rgb, Settings, default_curve,
+};
+use crate::state::{self, Caps, CaptureTarget, Cmd, Sample, Telemetry};
 use crate::sys;
 use crate::window;
 
@@ -133,6 +135,8 @@ pub struct App {
     candidate: String,
     open_game: Option<usize>,
     frames: u8,
+    candidates_loaded: bool,
+    last_minimized: bool,
 }
 
 impl App {
@@ -147,15 +151,24 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // eframe shows the window after its first frame whatever the viewport says, so a -hidden start
-        // (the logon task) opened in a window. Hide it again on the second frame.
+        // (the logon task) briefly flashed a window. Cloak it via DWM on frame 1, then hide & uncloak on frame 2.
         if self.frames < 2 {
             self.frames += 1;
-            if !state::shared().window_visible {
-                if self.frames == 2 {
-                    window::hide();
-                } else {
+            if !state::is_window_visible() {
+                if self.frames == 1 {
+                    window::cloak(true);
                     ctx.request_repaint();
+                } else {
+                    window::hide();
+                    window::cloak(false);
                 }
+            }
+        }
+        if self.frames >= 2 {
+            let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+            if minimized != self.last_minimized {
+                self.last_minimized = minimized;
+                state::set_window_visible(!minimized);
             }
         }
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -170,17 +183,67 @@ impl eframe::App for App {
             self.dressed = true;
             window::dress();
         }
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !ui.ctx().egui_wants_keyboard_input() {
-            window::hide();
+        let capturing = state::capturing_key();
+        if !ui.ctx().egui_wants_keyboard_input() {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if capturing.is_some() {
+                    state::cancel_key_capture();
+                } else {
+                    window::hide();
+                }
+            } else if capturing.is_none() {
+                let (k1, k2, k3, ctrl_tab, ctrl_shift_tab) = ui.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::Num1) && !i.modifiers.any(),
+                        i.key_pressed(egui::Key::Num2) && !i.modifiers.any(),
+                        i.key_pressed(egui::Key::Num3) && !i.modifiers.any(),
+                        i.key_pressed(egui::Key::Tab) && i.modifiers.ctrl && !i.modifiers.shift,
+                        i.key_pressed(egui::Key::Tab) && i.modifiers.ctrl && i.modifiers.shift,
+                    )
+                });
+                if k1 {
+                    self.tab = Tab::Main;
+                } else if k2 {
+                    self.tab = Tab::Light;
+                } else if k3 {
+                    self.tab = Tab::Settings;
+                } else if ctrl_tab {
+                    self.tab = match self.tab {
+                        Tab::Main => Tab::Light,
+                        Tab::Light => Tab::Settings,
+                        Tab::Settings => Tab::Main,
+                    };
+                } else if ctrl_shift_tab {
+                    self.tab = match self.tab {
+                        Tab::Main => Tab::Settings,
+                        Tab::Light => Tab::Main,
+                        Tab::Settings => Tab::Light,
+                    };
+                }
+            }
         }
-        let (mut s, tele, caps, history, log) = {
+        if self.tab != Tab::Settings && capturing.is_some() {
+            state::cancel_key_capture();
+        }
+        let need_history = self.tab == Tab::Main && self.show_history;
+        let need_log = self.tab == Tab::Settings;
+        let (start_version, mut s, tele, caps, history, log) = {
             let sh = state::shared();
             (
+                sh.version,
                 sh.settings.clone(),
                 sh.tele.clone(),
                 sh.caps.clone(),
-                sh.history.clone(),
-                sh.log.clone(),
+                if need_history {
+                    sh.history.clone()
+                } else {
+                    VecDeque::new()
+                },
+                if need_log {
+                    sh.log.clone()
+                } else {
+                    VecDeque::new()
+                },
             )
         };
         let before = s.clone();
@@ -226,10 +289,12 @@ impl eframe::App for App {
             });
 
         if s != before {
-            state::update(|x| *x = s);
+            state::update_from_ui(&before, s, start_version);
         }
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_secs(2));
+        if state::is_window_visible() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(6));
+        }
     }
 }
 
@@ -270,21 +335,28 @@ fn choice(
             let on = chosen == Some(i);
             let off = disabled.contains(&i);
             let sense = if off { Sense::hover() } else { Sense::click() };
-            let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), sense);
-            let p = ui.painter();
-            if on {
-                p.rect_filled(rect, 4, CHOSEN);
-            } else if resp.hovered() && !off {
-                p.rect_filled(rect, 4, HOVER);
+            let (rect, mut resp) = ui.allocate_exact_size(vec2(w, 30.0), sense);
+            if !off {
+                resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             }
-            let color = if on {
-                ON_CHOSEN
-            } else if off {
+            let sel_t = ui.ctx().animate_bool_with_time(resp.id.with("sel"), on, 0.07);
+            let hov_t = ui.ctx().animate_bool_with_time(
+                resp.id.with("hov"),
+                resp.hovered() && !off && !on,
+                0.06,
+            );
+            let p = ui.painter();
+            if sel_t > 0.01 {
+                p.rect_filled(rect, 4, mix(HOVER, CHOSEN, sel_t));
+            } else if hov_t > 0.01 {
+                p.rect_filled(rect, 4, mix(WINDOW, HOVER, hov_t));
+            }
+            let color = if off {
                 TEXT_FAINT
-            } else if resp.hovered() {
-                TEXT
+            } else if sel_t > 0.5 {
+                mix(TEXT, ON_CHOSEN, (sel_t - 0.5) * 2.0)
             } else {
-                TEXT_DIM
+                mix(TEXT_DIM, TEXT, hov_t.max(sel_t * 2.0))
             };
             let font = if on {
                 FontId::new(13.5, semibold())
@@ -306,6 +378,7 @@ fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> egui::Response {
         ui.label(label);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (rect, mut resp) = ui.allocate_exact_size(vec2(36.0, 20.0), Sense::click());
+            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             if resp.clicked() {
                 *on = !*on;
                 resp.mark_changed();
@@ -444,9 +517,14 @@ impl App {
                     });
                     ui.add_space(28.0);
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                    let hint = if self.show_history { "10m -" } else { "10m +" };
+                    ui.label(RichText::new(hint).size(11.5).color(TEXT_FAINT));
+                });
             })
             .response
             .interact(Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text("Last 10 minutes");
         if resp.clicked() {
             self.show_history = !self.show_history;
@@ -463,7 +541,7 @@ impl App {
         for n in &t.notes {
             note(ui, n);
         }
-        if !t.on_ac && !t.rtx_apps.is_empty() {
+        if (!t.on_ac || matches!(t.power, power::QUIET | power::ECO)) && !t.rtx_apps.is_empty() {
             ui.horizontal(|ui| {
                 let names: Vec<&str> = t.rtx_apps.iter().map(|a| a.1.as_str()).collect();
                 note(ui, format!("Keeping the RTX awake: {}", names.join(", ")));
@@ -598,7 +676,7 @@ impl App {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             if ui.button("Turn off the screen").clicked() {
-                state::send(Cmd::ScreenOff);
+                state::send(Cmd::ScreenOff { from_hotkey: false });
             }
             note(
                 ui,
@@ -795,17 +873,42 @@ impl App {
         t: &Telemetry,
         log: &VecDeque<String>,
     ) {
-        heading(ui, "CPU turbo");
-        switch(ui, &mut s.turbo_off_quiet, "Off in Quiet and Eco");
-        switch(ui, &mut s.turbo_off_battery, "Off on battery");
+        heading(ui, "Power & CPU");
+        switch(ui, &mut s.tune_power_plan, "Optimize Windows power per mode");
         note(
             ui,
-            if t.turbo_off {
-                "Off now: cooler and quieter, a little slower in short bursts."
-            } else {
-                "On now."
-            },
+            "Tunes EPP, E-core scheduling, core parking, PCIe ASPM and Intel GPU per mode.",
         );
+        switch(ui, &mut s.turbo_off_quiet, "CPU turbo off in Quiet and Eco");
+        switch(ui, &mut s.turbo_off_battery, "CPU turbo off on battery");
+        if s.tune_power_plan {
+            note(ui, "Quiet & Eco CPU frequency cap");
+            let caps_mhz = [0u32, 1600, 2000, 2400, 3000];
+            let at = caps_mhz.iter().position(|&v| v == s.quiet_cpu_mhz);
+            if let Some(i) = choice(
+                ui,
+                &["No cap", "1.6 GHz", "2.0 GHz", "2.4 GHz", "3.0 GHz"],
+                at,
+                &[],
+            ) {
+                s.quiet_cpu_mhz = caps_mhz[i];
+            }
+        }
+        switch(ui, &mut s.quiet_fans_auto, "Auto fans in Quiet and Eco");
+        switch(ui, &mut s.quiet_60hz, "60 Hz in Quiet and Eco");
+        switch(ui, &mut s.battery_60hz, "60 Hz on battery");
+        if !t.power_tune.is_empty() {
+            note(ui, &t.power_tune);
+        } else {
+            note(
+                ui,
+                if t.turbo_off {
+                    "CPU turbo off now: cooler and quieter."
+                } else {
+                    "CPU turbo on now."
+                },
+            );
+        }
 
         rule(ui);
         self.graphics(ui, s, caps, t);
@@ -910,11 +1013,23 @@ impl App {
                 "Ctrl+Alt+P power · F fans · L light · O this window · D screen off",
             );
         }
-        switch(
+        key_binding_ui(
             ui,
-            &mut s.key_cycles_power,
-            "PredatorSense key changes power mode",
+            "PredatorSense key",
+            &mut s.predatorsense_action,
+            &mut s.custom_predatorsense_key,
+            CaptureTarget::PredatorSense,
+            [KeyAction::OpenWindow, KeyAction::CyclePower, KeyAction::Off],
         );
+        key_binding_ui(
+            ui,
+            "Mode / Turbo key",
+            &mut s.mode_key_action,
+            &mut s.custom_mode_key,
+            CaptureTarget::Mode,
+            [KeyAction::CyclePower, KeyAction::OpenWindow, KeyAction::Off],
+        );
+        switch(ui, &mut s.osd_enabled, "On-screen notification");
         switch(ui, &mut s.tray_shows_temp, "Temperature in the tray");
         let mut fast = s.fast_boot.or(caps.fast_boot).unwrap_or(false);
         if switch(ui, &mut fast, "Fast boot").changed() {
@@ -932,7 +1047,7 @@ impl App {
                 if log.is_empty() {
                     note(
                         ui,
-                        "Empty. Press the PredatorSense key to see its event here.",
+                        "Empty. Press the PredatorSense or Mode key to see its event here.",
                     );
                 }
                 for line in log.iter().rev() {
@@ -978,6 +1093,20 @@ impl App {
             if switch(ui, &mut on, "Panel overdrive (less ghosting)").changed() {
                 s.overdrive = Some(on);
             }
+        }
+        if caps.afterburner {
+            switch(
+                ui,
+                &mut s.gpu_undervolt_sync,
+                "Sync GPU undervolt with mode (Afterburner)",
+            );
+            let uv_text = match t.gpu_uv_profile {
+                Some(p) => format!(
+                    "Active: Profile {p} · Quiet/Balanced → Profile 1 · Perf/Turbo → Profile 2 · Eco/Battery leaves RTX asleep."
+                ),
+                None => "Quiet/Balanced → Profile 1 · Perf/Turbo → Profile 2 · Eco/Battery leaves RTX asleep.".to_string(),
+            };
+            note(ui, uv_text);
         }
         ui.add_space(4.0);
         if t.rtx_apps.is_empty() {
@@ -1038,7 +1167,8 @@ impl App {
             self.open_game = None;
         }
         ui.horizontal(|ui| {
-            if self.candidates.is_empty() {
+            if !self.candidates_loaded {
+                self.candidates_loaded = true;
                 self.candidates = sys::windowed_process_names();
             }
             let text = if self.candidate.is_empty() {
@@ -1164,6 +1294,56 @@ fn fan_test(ui: &mut Ui, caps: &Caps) {
     }
 }
 
+fn key_binding_ui(
+    ui: &mut Ui,
+    title: &str,
+    action: &mut KeyAction,
+    custom: &mut Option<KeyTrigger>,
+    target: CaptureTarget,
+    order: [KeyAction; 3],
+) {
+    ui.add_space(4.0);
+    note(ui, title);
+    let labels = [order[0].name(), order[1].name(), order[2].name()];
+    let chosen = order.iter().position(|a| a == action);
+    if let Some(i) = choice(ui, &labels, chosen, &[]) {
+        *action = order[i];
+    }
+    let capturing_this = state::capturing_key() == Some(target);
+    ui.horizontal(|ui| {
+        if capturing_this {
+            ui.label(
+                RichText::new("Press your key now… (Esc to cancel)")
+                    .size(12.0)
+                    .color(TEXT),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Cancel").clicked() {
+                    state::cancel_key_capture();
+                }
+            });
+        } else {
+            let status = match custom {
+                Some(t) => t.label(),
+                None => "Built-in".to_string(),
+            };
+            ui.label(RichText::new(status).size(11.5).color(TEXT_DIM));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("Detect")
+                    .on_hover_text("Press the physical key to bind it for this laptop")
+                    .clicked()
+                {
+                    state::start_key_capture(target);
+                }
+                if custom.is_some() && ui.small_button("Reset").clicked() {
+                    *custom = None;
+                }
+            });
+        }
+    });
+}
+
 /// Ready-made schemes: four keyboard zones left to right, then the lid logo.
 const PRESETS: [(&str, [Rgb; 4], Rgb); 8] = [
     (
@@ -1231,6 +1411,7 @@ fn presets(ui: &mut Ui, s: &mut Settings) {
                 ui.vertical(|ui| {
                     ui.set_width(w);
                     let (rect, resp) = ui.allocate_exact_size(vec2(w, 18.0), Sense::click());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     let stripe = rect.width() / 4.0;
                     for (i, z) in zones.iter().enumerate() {
                         let r = Rect::from_min_size(
@@ -1240,8 +1421,8 @@ fn presets(ui: &mut Ui, s: &mut Settings) {
                         ui.painter().rect_filled(r, 0, rgb(*z));
                     }
                     let current = s.lighting.effect == Effect::Static
-                        && !s.lighting.same_color
-                        && s.lighting.zones == *zones;
+                        && s.lighting.zones == *zones
+                        && s.lighting.logo_color == *logo;
                     if current {
                         ui.painter().rect_stroke(
                             rect,
@@ -1317,6 +1498,7 @@ fn time_edit(ui: &mut Ui, id: &str, minutes: &mut u16) {
 
 fn swatch(ui: &mut Ui, c: Rgb, selected: bool, size: Vec2) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let p = ui.painter();
     p.rect_filled(rect, 4, rgb(c));
     if selected {
@@ -1533,6 +1715,7 @@ fn curve_editor(ui: &mut Ui, curve: &mut [[u8; 2]], temp: u32, dragging: &mut Op
         } else {
             curve[i + 1][0] as f32 - 1.0
         };
+        let (lo, hi) = (lo.min(hi), lo.max(hi));
         curve[i] = [
             t.clamp(lo, hi).round() as u8,
             pct.clamp(0.0, 100.0).round() as u8,

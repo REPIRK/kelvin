@@ -10,7 +10,8 @@ use windows::Win32::System::Com::{
     RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE, SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
-    SafeArrayAccessData, SafeArrayCreateVector, SafeArrayGetUBound, SafeArrayUnaccessData,
+    SafeArrayAccessData, SafeArrayCreateVector, SafeArrayGetElemsize, SafeArrayGetLBound,
+    SafeArrayGetUBound, SafeArrayUnaccessData,
 };
 use windows::Win32::System::Variant::{
     VARENUM, VARIANT, VT_ARRAY, VT_BSTR, VT_I1, VT_I2, VT_I4, VT_I8, VT_UI1, VT_UI2, VT_UI4,
@@ -77,6 +78,7 @@ pub struct Wmi {
     svc: IWbemServices,
     paths: HashMap<String, BSTR>,
     classes: HashMap<String, IWbemClassObject>,
+    methods: HashMap<(String, String), Option<IWbemClassObject>>,
 }
 
 impl Wmi {
@@ -110,6 +112,7 @@ impl Wmi {
                 svc,
                 paths: HashMap::new(),
                 classes: HashMap::new(),
+                methods: HashMap::new(),
             })
         }
     }
@@ -164,6 +167,22 @@ impl Wmi {
         }
     }
 
+    fn in_sig(&mut self, class: &str, method: &str) -> Result<Option<IWbemClassObject>> {
+        let key = (class.to_string(), method.to_string());
+        if let Some(sig) = self.methods.get(&key) {
+            return Ok(sig.clone());
+        }
+        let class_obj = self.class(class)?;
+        unsafe {
+            let mut in_sig: Option<IWbemClassObject> = None;
+            class_obj
+                .GetMethod(&HSTRING::from(method), 0, &mut in_sig, std::ptr::null_mut())
+                .map_err(|e| err("GetMethod", e))?;
+            self.methods.insert(key, in_sig.clone());
+            Ok(in_sig)
+        }
+    }
+
     /// Calls `class.method(args)` on the class's instance and returns the named outputs.
     pub fn call(
         &mut self,
@@ -173,12 +192,8 @@ impl Wmi {
         outputs: &[&str],
     ) -> Result<Vec<Value>> {
         let path = self.instance_path(class)?;
-        let class_obj = self.class(class)?;
+        let in_sig = self.in_sig(class, method)?;
         unsafe {
-            let mut in_sig: Option<IWbemClassObject> = None;
-            class_obj
-                .GetMethod(&HSTRING::from(method), 0, &mut in_sig, std::ptr::null_mut())
-                .map_err(|e| err("GetMethod", e))?;
             let in_params = match in_sig {
                 Some(sig) => Some(sig.SpawnInstance(0).map_err(|e| err("SpawnInstance", e))?),
                 None => None,
@@ -205,6 +220,8 @@ impl Wmi {
                 .map_err(|e| {
                     // A stale connection after sleep shows up here; the caller reconnects.
                     self.paths.clear();
+                    self.classes.clear();
+                    self.methods.clear();
                     err(&format!("ExecMethod {method}"), e)
                 })?;
             let out = match out {
@@ -277,6 +294,11 @@ pub fn next_event(
         Ok(Some(match get_prop(&obj, prop) {
             Some(RawVal::Bytes(b)) => b,
             Some(RawVal::Int(v)) => v.to_le_bytes().to_vec(),
+            Some(RawVal::Str(s)) => s
+                .trim()
+                .parse::<u64>()
+                .map(|v| v.to_le_bytes().to_vec())
+                .unwrap_or_default(),
             _ => Vec::new(),
         }))
     }
@@ -335,13 +357,18 @@ unsafe fn from_variant(v: &VARIANT) -> Option<RawVal> {
 
 unsafe fn read_byte_array(sa: *mut SAFEARRAY) -> Vec<u8> {
     unsafe {
-        if sa.is_null() {
+        if sa.is_null() || SafeArrayGetElemsize(sa) != 1 {
             return Vec::new();
         }
-        let n = match SafeArrayGetUBound(sa, 1) {
-            Ok(ub) if ub >= 0 => (ub + 1) as usize,
+        let lb = match SafeArrayGetLBound(sa, 1) {
+            Ok(lb) => lb,
+            Err(_) => return Vec::new(),
+        };
+        let ub = match SafeArrayGetUBound(sa, 1) {
+            Ok(ub) if ub >= lb => ub,
             _ => return Vec::new(),
         };
+        let n = (ub - lb + 1) as usize;
         let mut data = std::ptr::null_mut();
         if SafeArrayAccessData(sa, &mut data).is_err() {
             return Vec::new();

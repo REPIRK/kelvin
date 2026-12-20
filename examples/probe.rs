@@ -1,15 +1,7 @@
 //! `cargo run --example probe`: finds the lighting controller and the Acer WMI class without the app.
 //! WMI answers administrators only; run elevated to see sensor values.
 
-#[path = "../src/ene.rs"]
-#[allow(dead_code)]
-mod ene;
-#[path = "../src/gpu.rs"]
-#[allow(dead_code)]
-mod gpu;
-#[path = "../src/wmi.rs"]
-#[allow(dead_code)]
-mod wmi;
+use kelvin::{ene, gpu, wmi};
 
 fn main() {
     println!(

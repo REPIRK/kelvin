@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND};
 use windows::Win32::Graphics::Gdi::{
     CDS_TEST, CDS_UPDATEREGISTRY, ChangeDisplaySettingsW, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
     DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
@@ -14,9 +14,15 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_DWORD, RRF_RT_REG_DWORD, RegDeleteKeyValueW,
+    RegGetValueW, RegSetKeyValueW,
+};
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
+
+use crate::settings::GameProfile;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -29,6 +35,35 @@ pub fn on_ac() -> Option<bool> {
         0 => Some(false),
         _ => None,
     }
+}
+
+fn exe_slice(buf: &[u16]) -> &[u16] {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    &buf[..len]
+}
+
+fn eq_utf16_ignore_ascii_case(wide: &[u16], target: &str) -> bool {
+    let mut wide_it = wide.iter().copied();
+    let mut char_buf = [0u16; 2];
+    for ch in target.chars() {
+        let lower = ch.to_ascii_lowercase();
+        for &mut u in lower.encode_utf16(&mut char_buf) {
+            let Some(w) = wide_it.next() else {
+                return false;
+            };
+            let w_norm = if w <= 0x7F {
+                (w as u8 as char).to_ascii_lowercase() as u16
+            } else {
+                w
+            };
+            if w_norm != u {
+                // Fallback for non-ASCII case folding.
+                let s = String::from_utf16_lossy(wide);
+                return s.eq_ignore_ascii_case(target) || s.to_lowercase() == target.to_lowercase();
+            }
+        }
+    }
+    wide_it.next().is_none()
 }
 
 /// Other programs that drive the same fans and lights: Predator Control (C#, and this app before its rename) and PredatorSense.
@@ -51,17 +86,15 @@ pub fn rivals() -> Vec<(u32, String)> {
         };
         if Process32FirstW(snap, &mut e).is_ok() {
             loop {
-                let len = e
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(e.szExeFile.len());
-                let name = String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase();
-                if e.th32ProcessID != me && NAMES.contains(&name.as_str()) {
-                    out.push((
-                        e.th32ProcessID,
-                        process_path(e.th32ProcessID).unwrap_or(name),
-                    ));
+                if e.th32ProcessID != me {
+                    let wide = exe_slice(&e.szExeFile);
+                    if NAMES.iter().any(|n| eq_utf16_ignore_ascii_case(wide, n)) {
+                        let fallback = String::from_utf16_lossy(wide);
+                        out.push((
+                            e.th32ProcessID,
+                            process_path(e.th32ProcessID).unwrap_or(fallback),
+                        ));
+                    }
                 }
                 if Process32NextW(snap, &mut e).is_err() {
                     break;
@@ -107,6 +140,7 @@ pub fn terminate(pid: u32) -> bool {
 }
 
 pub fn idle_seconds() -> u32 {
+    use windows::Win32::System::SystemInformation::GetTickCount;
     let mut info = LASTINPUTINFO {
         cbSize: size_of::<LASTINPUTINFO>() as u32,
         dwTime: 0,
@@ -124,33 +158,39 @@ pub fn local_minute() -> u16 {
     t.wHour * 60 + t.wMinute
 }
 
-/// Lower-case executable names of running processes.
-pub fn process_names() -> HashSet<String> {
-    let mut out = HashSet::new();
+/// Finds the first configured game profile matching a currently running process without
+/// allocating strings for unrelated processes.
+pub fn find_running_game<'a>(games: &'a [GameProfile]) -> Option<&'a GameProfile> {
+    if games.is_empty() {
+        return None;
+    }
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return out;
+            return None;
         };
         let mut e = PROCESSENTRY32W {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
+        let mut matched: Option<&'a GameProfile> = None;
         if Process32FirstW(snap, &mut e).is_ok() {
             loop {
-                let len = e
-                    .szExeFile
+                let wide = exe_slice(&e.szExeFile);
+                if let Some(g) = games
                     .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(e.szExeFile.len());
-                out.insert(String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase());
+                    .find(|g| eq_utf16_ignore_ascii_case(wide, &g.exe))
+                {
+                    matched = Some(g);
+                    break;
+                }
                 if Process32NextW(snap, &mut e).is_err() {
                     break;
                 }
             }
         }
         let _ = CloseHandle(snap);
+        matched
     }
-    out
 }
 
 fn devmode() -> DEVMODEW {
@@ -211,12 +251,19 @@ pub fn set_hz(hz: u32) -> bool {
     let Some(cur) = current_mode() else {
         return false;
     };
-    if cur.dmDisplayFrequency == hz {
+    if cur.dmDisplayFrequency == hz || (hz == 60 && cur.dmDisplayFrequency == 59) {
         return true;
     }
-    let Some(mut target) = modes()
-        .into_iter()
+    let all = modes();
+    let Some(mut target) = all
+        .iter()
         .find(|m| same_geometry(m, &cur) && m.dmDisplayFrequency == hz)
+        .or_else(|| {
+            (hz == 60)
+                .then(|| all.iter().find(|m| same_geometry(m, &cur) && m.dmDisplayFrequency == 59))
+                .flatten()
+        })
+        .copied()
     else {
         return false;
     };
@@ -238,17 +285,52 @@ fn schtasks(args: &[&str]) -> Option<std::process::Output> {
         .ok()
 }
 
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn decode_schtasks_xml(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    // Heuristic: UTF-16LE without BOM has NULs in odd positions on ASCII XML headers (`<\0?\0x\0m\0l`).
+    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) && bytes[1] == 0 && bytes[3] == 0 {
+        let u16s: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn xml_points_to_exe(bytes: &[u8], exe: &str) -> bool {
+    let xml = decode_schtasks_xml(bytes).to_lowercase();
+    let raw = exe.to_lowercase();
+    let esc = xml_escape(&raw);
+    xml.contains(&raw) || xml.contains(&esc)
+}
+
 /// The logon task (shared name with the C# app it replaces) and whether it starts this exe.
 pub fn startup_state() -> (bool, bool) {
     match schtasks(&["/Query", "/TN", TASK, "/XML"]) {
         Some(o) if o.status.success() => {
-            let xml = String::from_utf8_lossy(&o.stdout).to_lowercase();
             let exe = std::env::current_exe()
-                .map(|p| p.to_string_lossy().to_lowercase())
+                .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            // schtasks prints UTF-16 when redirected on some systems; compare without the NULs.
-            let xml: String = xml.chars().filter(|&c| c != '\0').collect();
-            (true, xml.contains(&exe))
+            (true, xml_points_to_exe(&o.stdout, &exe))
         }
         _ => (false, false),
     }
@@ -274,11 +356,6 @@ pub fn set_startup(enable: bool) -> bool {
     let user = std::env::var("USERDOMAIN")
         .map(|d| format!("{d}\\{}", std::env::var("USERNAME").unwrap_or_default()))
         .unwrap_or_default();
-    let esc = |s: &str| {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-    };
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -303,10 +380,10 @@ pub fn set_startup(enable: bool) -> bool {
   </Settings>
   <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>-hidden</Arguments></Exec></Actions>
 </Task>"#,
-        user = esc(&user),
-        exe = esc(&exe)
+        user = xml_escape(&user),
+        exe = xml_escape(&exe)
     );
-    let path = std::env::temp_dir().join("KelvinStartup.xml");
+    let path = crate::settings::data_dir().join("KelvinStartup.xml");
     let mut bytes = vec![0xFF, 0xFE];
     for u in xml.encode_utf16() {
         bytes.extend_from_slice(&u.to_le_bytes());
@@ -382,81 +459,85 @@ pub fn windowed_process_names() -> Vec<String> {
     names
 }
 
-const FAST_STARTUP_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power";
-const STARTUP_DELAY_KEY: &str =
-    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize";
+const FAST_STARTUP_SUBKEY: PCWSTR = w!(r"SYSTEM\CurrentControlSet\Control\Session Manager\Power");
+const STARTUP_DELAY_SUBKEY: PCWSTR =
+    w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize");
 
-fn run(exe: &str, args: &[&str]) -> Option<String> {
-    let o = Command::new(exe)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    o.status
-        .success()
-        .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+fn reg_dword(root: HKEY, subkey: PCWSTR, name: PCWSTR) -> Option<u32> {
+    let mut v = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    unsafe {
+        RegGetValueW(
+            root,
+            subkey,
+            name,
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut _ as _),
+            Some(&mut size),
+        )
+        .is_ok()
+        .then_some(v)
+    }
 }
 
-fn reg_dword(key: &str, name: &str) -> Option<u32> {
-    let out = run("reg.exe", &["query", key, "/v", name])?;
-    let hex = out.split_whitespace().last()?.trim_start_matches("0x");
-    u32::from_str_radix(hex, 16).ok()
+fn reg_set_dword(root: HKEY, subkey: PCWSTR, name: PCWSTR, value: u32) -> bool {
+    unsafe {
+        RegSetKeyValueW(
+            root,
+            subkey,
+            name,
+            REG_DWORD.0,
+            Some(&value as *const _ as _),
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+    }
+}
+
+fn reg_delete_value(root: HKEY, subkey: PCWSTR, name: PCWSTR) -> bool {
+    let err = unsafe { RegDeleteKeyValueW(root, subkey, name) };
+    err.is_ok() || err == ERROR_FILE_NOT_FOUND
 }
 
 /// Fast Startup on (it needs hibernation) and no delay before startup apps.
 pub fn fast_boot() -> bool {
-    reg_dword(FAST_STARTUP_KEY, "HiberbootEnabled") == Some(1)
-        && reg_dword(STARTUP_DELAY_KEY, "StartupDelayInMSec") == Some(0)
+    reg_dword(HKEY_LOCAL_MACHINE, FAST_STARTUP_SUBKEY, w!("HiberbootEnabled")) == Some(1)
+        && reg_dword(
+            HKEY_CURRENT_USER,
+            STARTUP_DELAY_SUBKEY,
+            w!("StartupDelayInMSec"),
+        ) == Some(0)
 }
 
 pub fn set_fast_boot(on: bool) -> bool {
     let mut ok = true;
     if on {
-        ok &= run("powercfg.exe", &["/hibernate", "on"]).is_some();
-        ok &= run(
-            "reg.exe",
-            &[
-                "add",
-                STARTUP_DELAY_KEY,
-                "/v",
-                "StartupDelayInMSec",
-                "/t",
-                "REG_DWORD",
-                "/d",
-                "0",
-                "/f",
-            ],
-        )
-        .is_some();
+        ok &= Command::new("powercfg.exe")
+            .args(["/hibernate", "on"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        ok &= reg_set_dword(
+            HKEY_CURRENT_USER,
+            STARTUP_DELAY_SUBKEY,
+            w!("StartupDelayInMSec"),
+            0,
+        );
     } else {
         // Hibernation stays: the user may use it apart from Fast Startup.
-        ok &= run(
-            "reg.exe",
-            &[
-                "delete",
-                STARTUP_DELAY_KEY,
-                "/v",
-                "StartupDelayInMSec",
-                "/f",
-            ],
-        )
-        .is_some();
+        ok &= reg_delete_value(
+            HKEY_CURRENT_USER,
+            STARTUP_DELAY_SUBKEY,
+            w!("StartupDelayInMSec"),
+        );
     }
-    ok &= run(
-        "reg.exe",
-        &[
-            "add",
-            FAST_STARTUP_KEY,
-            "/v",
-            "HiberbootEnabled",
-            "/t",
-            "REG_DWORD",
-            "/d",
-            if on { "1" } else { "0" },
-            "/f",
-        ],
-    )
-    .is_some();
+    ok &= reg_set_dword(
+        HKEY_LOCAL_MACHINE,
+        FAST_STARTUP_SUBKEY,
+        w!("HiberbootEnabled"),
+        u32::from(on),
+    );
     ok
 }
 
@@ -465,18 +546,6 @@ pub fn restart_windows() {
         .args(["/r", "/t", "0"])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
-}
-
-/// Tick count of the last keyboard or mouse input in the session.
-pub fn last_input_tick() -> u32 {
-    let mut info = LASTINPUTINFO {
-        cbSize: size_of::<LASTINPUTINFO>() as u32,
-        dwTime: 0,
-    };
-    unsafe {
-        let _ = GetLastInputInfo(&mut info);
-    }
-    info.dwTime
 }
 
 /// Keeps the display and the machine on while the screen is dark on purpose: the display timeout would
@@ -491,5 +560,29 @@ pub fn keep_awake(on: bool) {
         } else {
             ES_CONTINUOUS
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::xml_points_to_exe;
+
+    #[test]
+    fn schtasks_xml_handles_utf16le_cyrillic_and_ampersand() {
+        let exe = r"C:\Users\Иван\AppData\R&D\Kelvin.exe";
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task><Command>{}</Command></Task>",
+            r"C:\Users\Иван\AppData\R&amp;D\Kelvin.exe"
+        );
+        let mut utf16le = vec![0xFFu8, 0xFE];
+        for u in xml.encode_utf16() {
+            utf16le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert!(xml_points_to_exe(&utf16le, exe));
+        assert!(xml_points_to_exe(xml.as_bytes(), exe));
+        assert!(!xml_points_to_exe(
+            b"<Task><Command>C:\\Other\\Kelvin.exe</Command></Task>",
+            exe
+        ));
     }
 }

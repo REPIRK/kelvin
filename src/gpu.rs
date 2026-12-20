@@ -3,11 +3,14 @@
 //! Reading the GPU Engine counters does not wake the GPU; nothing here talks to the NVIDIA driver.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::System::Performance::{
     PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
-    PdhAddEnglishCounterW, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+    PdhOpenQueryW,
 };
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_DWORD, RegGetValueW, RegSetKeyValueW,
@@ -57,6 +60,7 @@ impl GpuUsers {
                 &mut counter,
             ) != 0
             {
+                let _ = PdhCloseQuery(query);
                 return None;
             }
             let _ = PdhCollectQueryData(query);
@@ -86,18 +90,30 @@ impl GpuUsers {
             {
                 return out;
             }
-            let mut buf = vec![0u8; size as usize];
-            let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-            if PdhGetFormattedCounterArrayW(
-                self.counter,
-                PDH_FMT_DOUBLE,
-                &mut size,
-                &mut count,
-                Some(items),
-            ) != 0
-            {
+            let mut buf: Vec<u64> = Vec::new();
+            let mut ok = false;
+            for _ in 0..2 {
+                buf.resize((size as usize).div_ceil(8), 0);
+                let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+                let st = PdhGetFormattedCounterArrayW(
+                    self.counter,
+                    PDH_FMT_DOUBLE,
+                    &mut size,
+                    &mut count,
+                    Some(items),
+                );
+                if st == 0 {
+                    ok = true;
+                    break;
+                }
+                if st != PDH_MORE_DATA {
+                    return out;
+                }
+            }
+            if !ok {
                 return out;
             }
+            let items = buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W;
             for k in 0..count as usize {
                 let item = &*items.add(k);
                 let Ok(name) = item.szName.to_string() else {
@@ -122,6 +138,14 @@ impl GpuUsers {
             }
         }
         out
+    }
+}
+
+impl Drop for GpuUsers {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = PdhCloseQuery(self.query);
+        }
     }
 }
 
@@ -158,5 +182,64 @@ pub fn mode_capability() -> Option<u32> {
         )
         .is_ok()
         .then_some(v)
+    }
+}
+
+/// Path to MSI Afterburner if installed in the standard Program Files directories (cached).
+pub fn afterburner_path() -> Option<&'static PathBuf> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        [
+            r"C:\Program Files (x86)\MSI Afterburner\MSIAfterburner.exe",
+            r"C:\Program Files\MSI Afterburner\MSIAfterburner.exe",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+    })
+    .as_ref()
+}
+
+/// Undervolt profile index (`1` Quiet/Balanced, `2` Performance/Turbo) or `None` on battery/Eco.
+/// Mode codes match `crate::acer::power` (0x04 Performance, 0x05 Turbo, 0x06 Eco).
+pub fn undervolt_profile_for(power_mode: u8, on_ac: bool) -> Option<u8> {
+    if !on_ac || power_mode == 0x06 {
+        return None;
+    }
+    match power_mode {
+        0x04 | 0x05 => Some(2),
+        _ => Some(1),
+    }
+}
+
+/// Applies MSI Afterburner profile (`-Profile1`..`-Profile5`) non-blocking without a console window.
+pub fn apply_afterburner_profile(profile: u8) -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Some(exe) = afterburner_path() else {
+        return false;
+    };
+    Command::new(exe)
+        .arg(format!("-Profile{profile}"))
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::undervolt_profile_for;
+
+    #[test]
+    fn undervolt_profile_matches_mode_and_ac() {
+        assert_eq!(undervolt_profile_for(0x00, true), Some(1)); // Quiet AC
+        assert_eq!(undervolt_profile_for(0x01, true), Some(1)); // Balanced AC
+        assert_eq!(undervolt_profile_for(0x04, true), Some(2)); // Performance AC
+        assert_eq!(undervolt_profile_for(0x05, true), Some(2)); // Turbo AC
+        assert_eq!(undervolt_profile_for(0x06, true), None);    // Eco
+        assert_eq!(undervolt_profile_for(0x00, false), None);   // Quiet battery
+        assert_eq!(undervolt_profile_for(0x05, false), None);   // Turbo battery
     }
 }

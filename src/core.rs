@@ -1,8 +1,8 @@
-//! The hardware thread. Owns the WMI connection and the lighting controller; every 100 ms it handles
-//! commands and the lighting (idle fade must react at once), every 2 s it reads the sensors and steers the
-//! fans. What runs is the user's settings overlaid by the night schedule and then the active game; only
-//! what differs from what was last applied is sent.
+//! The hardware thread. Owns the WMI connection and the lighting controller; dynamically sleeps
+//! until the nearest deadline (telemetry, game polling, idle lighting fade, or mode-key resend) and
+//! wakes immediately on commands.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -10,13 +10,20 @@ use crate::acer::{Acer, FanHw, power};
 use crate::ene::{Ene, Report};
 use crate::fans::Fans;
 use crate::lighting::{self, Moment};
-use crate::settings::{Effect, FanKind, GameProfile, Settings, curve_at};
-use crate::state::{self, Cmd, HISTORY_LEN, Sample};
+use crate::settings::{Effect, FanKind, GameProfile, KeyAction, KeyTrigger, Settings, curve_at};
+use crate::state::{self, CaptureTarget, Cmd, HISTORY_LEN, Sample};
 use crate::sys;
 
-const TELEMETRY_EVERY: Duration = Duration::from_secs(2);
+const TELEMETRY_VISIBLE: Duration = Duration::from_secs(2);
+const TELEMETRY_STEERED: Duration = Duration::from_secs(3);
+const TELEMETRY_IDLE: Duration = Duration::from_secs(6);
+const RIVALS_EVERY: Duration = Duration::from_secs(10);
 const GAMES_EVERY: Duration = Duration::from_secs(3);
 const BATTERY_LIMIT_EVERY: Duration = Duration::from_secs(300);
+const MAX_SLEEP: Duration = Duration::from_secs(6);
+const MIN_SLEEP: Duration = Duration::from_millis(10);
+const LIGHT_MIN_INTERVAL: Duration = Duration::from_millis(33);
+const FAN_DUTY_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
 /// What was last sent to the hardware; None means "unknown, send".
 #[derive(Default)]
@@ -31,7 +38,8 @@ struct Applied {
     boot_effect: Option<bool>,
     fast_boot: Option<bool>,
     overdrive: Option<bool>,
-    turbo: Option<bool>,
+    power_profile: Option<Option<crate::turbo::PlanProfile>>,
+    gpu_uv_profile: Option<Option<u8>>,
     lights: [Option<Vec<Report>>; 4],
 }
 
@@ -44,11 +52,23 @@ struct Effective {
     color: Option<[u8; 3]>,
 }
 
+#[derive(PartialEq, Eq)]
+struct LightKey {
+    version: u64,
+    effect: Effect,
+    color: Option<[u8; 3]>,
+    lights_off: bool,
+    level_pct: u8,
+    temp_step: u32,
+    power: u8,
+}
+
 struct Core {
     acer: Acer,
     ene: Option<Ene>,
     ene_retry: Instant,
     s: Settings,
+    s_version: u64,
     applied: Applied,
     fans: Fans,
     on_ac: Option<bool>,
@@ -56,11 +76,14 @@ struct Core {
     temps: [u32; 2],
     rpm: [u32; 2],
     smoothed: f32,
+    recent_temps: VecDeque<(Instant, u32, u32)>,
     last_tele: Option<Instant>,
     last_games: Option<Instant>,
     last_wall: SystemTime,
     game: Option<GameProfile>,
     level: f32,
+    last_light_tick: Instant,
+    light_key: Option<LightKey>,
     save_due: Option<Instant>,
     fans_save_at: Instant,
     sensor_fail: u32,
@@ -72,14 +95,19 @@ struct Core {
     gpu_users: Option<crate::gpu::GpuUsers>,
     gpu_users_tried: bool,
     last_gpu_poll: Option<Instant>,
-    /// Screen-off request time; the display goes off a moment later so releasing the hotkey does not wake it.
-    screen_off: Option<Instant>,
-    /// Input tick when the display went off; any newer input means the user is back.
-    screen_off_input: Option<u32>,
+    last_rivals: Option<Instant>,
+    refresh_retry_at: Option<Instant>,
+    apply_now: bool,
+    screen_off: bool,
     /// The firmware lights the extra key again when the panel goes to brightness 0 and back, behind the
     /// cache's back: its state is resent every 0.5 s while dark and until this moment after.
     key_resend_until: Option<Instant>,
     last_key_resend: Instant,
+    last_light_send: Instant,
+    light_deferred: bool,
+    last_fan_duty_send: Instant,
+    fan_duty_deferred: bool,
+    last_tray_sig: (u32, u32, u8, String, bool),
 }
 
 /// Custom duty 20% then 100%, 12 s each, to see whether the fans follow duty writes at all.
@@ -94,7 +122,8 @@ pub fn run(rx: Receiver<Cmd>) {
     let mut c = Core::new();
     c.probe();
     loop {
-        match rx.recv_timeout(Duration::from_millis(100)) {
+        let timeout = c.next_wake_delay();
+        match rx.recv_timeout(timeout) {
             Ok(cmd) => {
                 if c.handle(cmd) {
                     return;
@@ -114,12 +143,19 @@ pub fn run(rx: Receiver<Cmd>) {
 
 impl Core {
     fn new() -> Self {
-        let s = state::shared().settings.clone();
+        let sh = state::shared();
+        let s = sh.settings.clone();
+        let s_version = sh.version;
+        drop(sh);
+        crate::keys::sync_custom_keys(&s);
+        let now = Instant::now();
+        let past = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
         Self {
             acer: Acer::new(),
             ene: Ene::open(),
-            ene_retry: Instant::now(),
+            ene_retry: now,
             s,
+            s_version,
             applied: Applied::default(),
             fans: Fans::load(),
             on_ac: None,
@@ -127,6 +163,7 @@ impl Core {
             temps: [0; 2],
             rpm: [0; 2],
             smoothed: 0.0,
+            recent_temps: VecDeque::with_capacity(8),
             last_tele: None,
             last_games: None,
             last_wall: SystemTime::now(),
@@ -134,8 +171,10 @@ impl Core {
             // From 0: lights come on at once but fade out, so a start at 1 with the lights off lit the
             // keyboard and the mode key for a second after every logon.
             level: 0.0,
+            last_light_tick: now,
+            light_key: None,
             save_due: None,
-            fans_save_at: Instant::now(),
+            fans_save_at: now,
             sensor_fail: 0,
             fan_test: None,
             light_fails: [0; 4],
@@ -144,26 +183,100 @@ impl Core {
             gpu_users: None,
             gpu_users_tried: false,
             last_gpu_poll: None,
-            screen_off: None,
-            screen_off_input: None,
+            last_rivals: None,
+            refresh_retry_at: None,
+            apply_now: false,
+            screen_off: false,
             key_resend_until: None,
-            last_key_resend: Instant::now(),
+            last_key_resend: now,
+            last_light_send: past,
+            light_deferred: false,
+            last_fan_duty_send: past,
+            fan_duty_deferred: false,
+            last_tray_sig: (0, 0, 0, String::new(), false),
+        }
+    }
+
+    fn next_wake_delay(&self) -> Duration {
+        if self.apply_now || self.last_tele.is_none() {
+            return Duration::ZERO;
+        }
+        let now = Instant::now();
+        let mut wake_at = now + MAX_SLEEP;
+
+        let visible = state::shared().window_visible;
+        let eff = self.effective();
+        let tele_every = self.tele_interval(visible, &eff);
+        if let Some(t) = self.last_tele {
+            wake_at = wake_at.min(t + tele_every);
+        }
+        if self.s.games_enabled && !self.s.games.is_empty() {
+            let next_games = self.last_games.map(|t| t + GAMES_EVERY).unwrap_or(now);
+            wake_at = wake_at.min(next_games);
+        }
+        if self.ene.is_some() {
+            let l = &self.s.lighting;
+            let idle = l.idle_off
+                && self.game.is_none()
+                && sys::idle_seconds() >= l.idle_minutes as u32 * 60;
+            let target = if idle || eff.lights_off { 0.0 } else { 1.0 };
+            if (self.level - target).abs() > 0.001 {
+                wake_at = wake_at.min(now + Duration::from_millis(50));
+            } else if l.enabled && l.idle_off && self.game.is_none() && self.level > 0.0 {
+                let rem = (l.idle_minutes as u32 * 60).saturating_sub(sys::idle_seconds());
+                wake_at = wake_at.min(now + Duration::from_secs(rem.max(1) as u64));
+            }
+        } else {
+            wake_at = wake_at.min(self.ene_retry + Duration::from_secs(30));
+        }
+        if self.screen_off || self.key_resend_until.is_some_and(|t| now < t) {
+            wake_at = wake_at.min(self.last_key_resend + Duration::from_millis(500));
+        }
+        if self.light_deferred {
+            wake_at = wake_at.min(self.last_light_send + LIGHT_MIN_INTERVAL);
+        }
+        if self.fan_duty_deferred {
+            wake_at = wake_at.min(self.last_fan_duty_send + FAN_DUTY_MIN_INTERVAL);
+        }
+        if let Some(t) = self.save_due {
+            wake_at = wake_at.min(t);
+        }
+
+        if wake_at <= now {
+            Duration::ZERO
+        } else {
+            (wake_at - now).max(MIN_SLEEP)
+        }
+    }
+
+    fn tele_interval(&self, visible: bool, eff: &Effective) -> Duration {
+        let steered = self.fan_test.is_some() || eff.fan.is_steered();
+        if visible {
+            TELEMETRY_VISIBLE
+        } else if steered {
+            TELEMETRY_STEERED
+        } else {
+            TELEMETRY_IDLE
         }
     }
 
     /// Reads what the machine has and what the firmware currently holds.
     fn probe(&mut self) {
+        crate::turbo::cleanup_legacy();
+        crate::dark::recover_legacy_state();
         let acer = self.acer.available();
-        // A dark screen left behind by a crash or kill: bring the brightness and the taskbar back.
+        // A dark screen left behind by a crash or kill: bring the brightness back.
         if let Some(b) = crate::dark::take_saved_brightness() {
             self.acer.set_brightness(b);
         }
-        if crate::dark::taskbar_left_hidden() {
-            crate::dark::taskbars(true);
+
+        // Read initial AC state before first apply so battery boot never runs Turbo/Afterburner.
+        self.on_ac = sys::on_ac();
+        if let Some(ac) = self.on_ac {
+            self.ac_pending = (Some(ac), 2);
+            self.apply_ac_rules(ac);
         }
-        if crate::dark::cursor_left_hidden() {
-            crate::dark::cursor(true);
-        }
+
         let boot = if acer {
             self.acer.get_boot_effect()
         } else {
@@ -181,17 +294,26 @@ impl Core {
             None
         };
         let gpu_mode = if acer { self.acer.get_gpu_mode() } else { None };
-        if acer {
-            // Start from the firmware's profile so the first apply does not fight a mode chosen elsewhere.
-            if let Some(p) = self.acer.get_power()
-                && power::ALL.contains(&p)
-                && p != self.s.power
-            {
-                state::log(format!("Firmware profile at start: {}", power::name(p)));
-            }
+        if acer
+            && let Some(p) = self.acer.get_power()
+            && power::ALL.contains(&p)
+            && p != self.s.power
+        {
+            state::log(format!("Firmware profile at start: {}", power::name(p)));
         }
-        let startup = sync_startup(self.s.start_with_windows);
+        let want_startup = self.s.start_with_windows;
+        let _ = std::thread::Builder::new()
+            .name("startup-sync".into())
+            .spawn(move || {
+                if sys::remove_legacy_task() {
+                    state::log("Removed the old PredatorControl logon task");
+                }
+                let ours = sync_startup(want_startup);
+                state::shared().caps.startup = Some(ours);
+                state::repaint();
+            });
         let rivals = sys::rivals();
+        self.last_rivals = Some(Instant::now());
         let mut sh = state::shared();
         sh.caps.rivals = rivals;
         sh.caps.acer = acer;
@@ -202,13 +324,13 @@ impl Core {
         sh.caps.overdrive = overdrive;
         sh.caps.gpu_mode = gpu_mode;
         sh.caps.gpu_modes = crate::gpu::mode_capability();
+        sh.caps.afterburner = crate::gpu::afterburner_path().is_some();
         let max_hz = sys::max_hz();
         sh.caps.max_hz = max_hz;
-        sh.caps.startup = Some(startup);
-        // The refresh rate is changed only when asked (or by a game), never on start: take what runs now.
+        sh.caps.startup = None;
+        // Keep settings.refresh_max as the single source of truth so restarts after temporary
+        // 60 Hz overrides restore the user's preferred refresh rate.
         let at_max = sys::current_hz() >= max_hz;
-        sh.settings.refresh_max = at_max;
-        self.s.refresh_max = at_max;
         self.applied.refresh_max = Some(at_max);
         sh.caps.error = if acer {
             None
@@ -226,26 +348,115 @@ impl Core {
         }
     }
 
+    fn apply_ac_rules(&mut self, ac: bool) {
+        let (p, f) = if ac {
+            (self.s.power_on_ac, self.s.fan_on_ac)
+        } else {
+            (self.s.power_on_battery, self.s.fan_on_battery)
+        };
+        if p.is_some() || f.is_some() {
+            if let Some(p) = p {
+                self.s.power = p;
+            }
+            if let Some(f) = f {
+                self.s.fan = f;
+            }
+            state::update(|s| {
+                if let Some(p) = p {
+                    s.power = p;
+                }
+                if let Some(f) = f {
+                    s.fan = f;
+                }
+            });
+            self.s_version = state::shared().version;
+        }
+    }
+
+    fn on_resume(&mut self) {
+        state::log("Resumed from sleep: reapplying");
+        self.acer.reconnect();
+        self.ene = Ene::open();
+        self.applied = Applied::default();
+        self.fans.reset_duty();
+        self.last_tele = None;
+        self.light_fails = [0; 4];
+        self.dead_lights = [false; 4];
+        self.light_key = None;
+        self.refresh_retry_at = None;
+        self.apply_now = true;
+    }
+
     /// Returns true to stop the thread.
     fn handle(&mut self, cmd: Cmd) -> bool {
         match cmd {
             Cmd::SettingsChanged => {
-                let new = state::shared().settings.clone();
+                let (new, ver) = {
+                    let sh = state::shared();
+                    (sh.settings.clone(), sh.version)
+                };
                 if new.start_with_windows != self.s.start_with_windows {
-                    let ours = sync_startup(new.start_with_windows);
-                    state::shared().caps.startup = Some(ours);
+                    let want = new.start_with_windows;
+                    let _ = std::thread::Builder::new()
+                        .name("startup-sync".into())
+                        .spawn(move || {
+                            let ours = sync_startup(want);
+                            state::shared().caps.startup = Some(ours);
+                            state::repaint();
+                        });
                 }
+                crate::keys::sync_custom_keys(&new);
                 self.s = new;
+                self.s_version = ver;
+                self.apply_now = true;
                 self.save_due = Some(Instant::now() + Duration::from_secs(1));
             }
             Cmd::FirmwareEvent(bytes) => self.firmware_event(&bytes),
-            Cmd::CyclePower => self.cycle_power(),
-            Cmd::ScreenOff => {
-                // Already dark: a second request must not save brightness 0 as the one to restore.
-                if self.screen_off.is_none() {
-                    self.screen_off = Some(Instant::now());
-                    self.screen_off_input = None;
+            Cmd::KeyTrigger(trigger) => self.handle_key_trigger(trigger, true),
+            Cmd::GpuUsersReady(users) => {
+                self.gpu_users = users;
+                if state::is_window_visible() {
+                    self.last_gpu_poll = None;
+                    self.poll_gpu_users(true);
+                    state::repaint();
                 }
+            }
+            Cmd::CyclePower => self.cycle_power(),
+            Cmd::ScreenOff { from_hotkey } => {
+                // Already dark: a second request must not save brightness 0 as the one to restore.
+                if !self.screen_off {
+                    if let Some(b) = self.acer.get_brightness().filter(|&b| b > 0) {
+                        crate::dark::save_brightness(b);
+                        self.acer.set_brightness(0);
+                    }
+                    self.screen_off = true;
+                    state::shared().tele.screen_off = true;
+                    crate::dark::start(from_hotkey, || state::send(Cmd::ScreenWake));
+                    crate::diag::log("Screen dark");
+                }
+            }
+            Cmd::ScreenWake => {
+                if self.screen_off {
+                    self.end_dark();
+                }
+            }
+            Cmd::PowerStatusChanged => {
+                if let Some(ac) = sys::on_ac() {
+                    self.ac_pending = (Some(ac), 2);
+                    if self.on_ac != Some(ac) {
+                        self.on_ac = Some(ac);
+                        self.apply_ac_rules(ac);
+                        self.last_tele = None;
+                        self.apply_now = true;
+                    }
+                }
+            }
+            Cmd::ResumedFromSleep => self.on_resume(),
+            Cmd::WindowShown => {
+                self.last_gpu_poll = None;
+                self.last_rivals = None;
+                self.last_tele = None;
+                self.apply_now = true;
             }
             Cmd::SetGpuMode(m) => {
                 let ok = self.acer.set_gpu_mode(m);
@@ -291,6 +502,7 @@ impl Core {
                 }
                 // Whatever they left the hardware in, send everything again.
                 self.applied = Applied::default();
+                self.light_key = None;
                 self.fans.reset_duty();
                 state::shared().caps.rivals = sys::rivals();
             }
@@ -309,46 +521,87 @@ impl Core {
         if matches!(eff.fan, FanKind::AutoPlus | FanKind::Curve) || self.fans.guard {
             self.acer.set_fan_behavior(FanHw::Auto);
         }
-        if self.screen_off.is_some() {
+        if self.screen_off {
             self.end_dark();
         }
-        // Turbo back to the scheme's own value: Windows keeps the power scheme after this app is gone.
-        crate::turbo::set_allowed(true);
+        if self.s.refresh_max && self.applied.refresh_max == Some(false) {
+            sys::set_hz(sys::max_hz());
+        }
+        // Restore any Windows power overrides: Windows keeps the power scheme after this app is gone.
+        crate::turbo::restore();
         self.s.save();
         self.fans.save();
     }
 
     fn firmware_event(&mut self, b: &[u8]) {
         let hex: Vec<String> = b.iter().take(8).map(|x| format!("{x:02X}")).collect();
-        state::log(format!("Firmware event {}", hex.join(" ")));
-        // Linux acer-wmi: function 0x07 is the gaming key event; key 0x04/0x05 the mode / PredatorSense key.
-        if b.len() >= 2 && b[0] == 0x07 && (b[1] == 0x04 || b[1] == 0x05) && self.s.key_cycles_power
-        {
-            self.cycle_power();
+        let msg = format!("Firmware event {}", hex.join(" "));
+        state::log(msg.clone());
+        crate::diag::log(msg);
+        let norm = KeyTrigger::normalize_wmi_bytes(b);
+        if !norm.is_empty() {
+            self.handle_key_trigger(KeyTrigger::Wmi { bytes: norm }, false);
+        }
+    }
+
+    fn handle_key_trigger(&mut self, trigger: KeyTrigger, log_event: bool) {
+        if let Some(target) = state::capturing_key() {
+            let label = trigger.label();
+            let target_name = match target {
+                CaptureTarget::PredatorSense => "PredatorSense",
+                CaptureTarget::Mode => "Mode",
+            };
+            state::cancel_key_capture();
+            state::update(|s| match target {
+                CaptureTarget::PredatorSense => s.custom_predatorsense_key = Some(trigger.clone()),
+                CaptureTarget::Mode => s.custom_mode_key = Some(trigger.clone()),
+            });
+            let msg = format!("Bound {target_name} key to {label}");
+            state::log(msg.clone());
+            crate::diag::log(msg);
+            return;
+        }
+        if log_event {
+            let msg = format!("Key event {}", trigger.label());
+            state::log(msg.clone());
+            crate::diag::log(msg);
+        }
+        match crate::keys::classify_trigger(&trigger, &self.s) {
+            Some(KeyAction::OpenWindow) => crate::window::toggle(),
+            Some(KeyAction::CyclePower) => self.cycle_power(),
+            Some(KeyAction::Off) | None => {}
         }
     }
 
     fn cycle_power(&mut self) {
-        {
-            let on_ac = self.on_ac.unwrap_or(true);
-            let order: &[u8] = if on_ac {
-                &[
-                    power::QUIET,
-                    power::BALANCED,
-                    power::PERFORMANCE,
-                    power::TURBO,
-                ]
-            } else {
-                &[power::ECO, power::QUIET, power::BALANCED]
-            };
-            let cur = self.effective().power;
-            let next = order
-                .iter()
-                .position(|&p| p == cur)
-                .map(|i| order[(i + 1) % order.len()])
-                .unwrap_or(order[0]);
-            state::log(format!("Power mode: {}", power::name(next)));
-            state::update(|s| s.power = next);
+        let on_ac = self.on_ac.unwrap_or(true);
+        let order: &[u8] = if on_ac {
+            &[
+                power::QUIET,
+                power::BALANCED,
+                power::PERFORMANCE,
+                power::TURBO,
+            ]
+        } else {
+            &[power::ECO, power::QUIET, power::BALANCED]
+        };
+        let cur = self.effective().power;
+        let next = order
+            .iter()
+            .position(|&p| p == cur)
+            .map(|i| order[(i + 1) % order.len()])
+            .unwrap_or(order[0]);
+        state::log(format!("Power mode: {}", power::name(next)));
+        self.s.power = next;
+        state::update(|s| s.power = next);
+        self.s_version = state::shared().version;
+        self.apply_now = true;
+        if self.s.osd_enabled {
+            crate::osd::show(
+                power::name(next),
+                None,
+                Some(crate::lighting::power_color(next)),
+            );
         }
     }
 
@@ -358,7 +611,7 @@ impl Core {
             power: s.power,
             fan: s.fan,
             refresh_max: s.refresh_max,
-            lights_off: !s.lighting.enabled || self.screen_off.is_some(),
+            lights_off: !s.lighting.enabled || self.screen_off,
             effect: s.lighting.effect,
             color: None,
         };
@@ -370,6 +623,18 @@ impl Core {
                 e.fan = FanKind::Auto;
             }
             e.lights_off |= s.night.lights_off;
+        }
+        if s.quiet_fans_auto
+            && matches!(e.power, power::QUIET | power::ECO)
+            && e.fan == FanKind::AutoPlus
+        {
+            e.fan = FanKind::Auto;
+        }
+        let on_battery = self.on_ac == Some(false);
+        if (s.quiet_60hz && matches!(e.power, power::QUIET | power::ECO))
+            || (s.battery_60hz && on_battery)
+        {
+            e.refresh_max = false;
         }
         if let Some(g) = &self.game {
             if let Some(p) = g.power {
@@ -394,21 +659,14 @@ impl Core {
     }
 
     fn tick(&mut self) {
-        // A jump in wall time means the machine slept: reconnect and resend everything.
+        // A jump in wall time means the machine slept (backup in case WM_POWERBROADCAST wasn't received).
         let now_wall = SystemTime::now();
         if now_wall
             .duration_since(self.last_wall)
             .map(|d| d > Duration::from_secs(15))
             .unwrap_or(false)
         {
-            state::log("Resumed from sleep: reapplying");
-            self.acer.reconnect();
-            self.ene = Ene::open();
-            self.applied = Applied::default();
-            self.fans.reset_duty();
-            self.last_tele = None;
-            self.light_fails = [0; 4];
-            self.dead_lights = [false; 4];
+            self.on_resume();
         }
         self.last_wall = now_wall;
 
@@ -417,22 +675,40 @@ impl Core {
             self.ene = Ene::open();
             if self.ene.is_some() {
                 state::shared().caps.hid_lighting = true;
+                self.light_key = None;
             }
         }
 
         let now = Instant::now();
+        if self.fan_duty_deferred && now.duration_since(self.last_fan_duty_send) >= FAN_DUTY_MIN_INTERVAL {
+            self.apply_now = true;
+        }
         if self.last_games.is_none_or(|t| now - t >= GAMES_EVERY) {
             self.last_games = Some(now);
             self.poll_games();
         }
-        if self.last_tele.is_none_or(|t| now - t >= TELEMETRY_EVERY) {
+        let visible = state::shared().window_visible;
+        let eff = self.effective();
+        let tele_every = self.tele_interval(visible, &eff);
+        if let Some(prev) = self.last_tele {
+            if now - prev >= tele_every {
+                let dt_secs = (now - prev).as_secs_f32();
+                self.last_tele = Some(now);
+                self.telemetry(dt_secs);
+                self.apply_slow(dt_secs);
+                self.apply_now = false;
+                self.poll_gpu_users(visible);
+            } else if self.apply_now {
+                self.apply_now = false;
+                self.apply_slow(0.0);
+            }
+        } else {
             self.last_tele = Some(now);
-            self.telemetry();
-            self.apply_slow();
-            let visible = state::shared().window_visible;
+            self.telemetry(2.0);
+            self.apply_slow(2.0);
+            self.apply_now = false;
             self.poll_gpu_users(visible);
         }
-        self.screen_off_step();
         self.apply_lighting();
 
         if self.save_due.is_some_and(|t| now >= t) {
@@ -452,24 +728,19 @@ impl Core {
             }
             return;
         }
-        let running = sys::process_names();
-        let found = self
-            .s
-            .games
-            .iter()
-            .find(|g| running.contains(&g.exe.to_lowercase()))
-            .cloned();
+        let found = sys::find_running_game(&self.s.games).cloned();
         if found.as_ref().map(|g| &g.exe) != self.game.as_ref().map(|g| &g.exe) {
             match &found {
                 Some(g) => state::log(format!("Game Sync: {}", g.exe)),
                 None => state::log("Game Sync: game closed, back to your settings"),
             }
             self.fans.reset_duty();
+            self.apply_now = true;
         }
         self.game = found;
     }
 
-    fn telemetry(&mut self) {
+    fn telemetry(&mut self, dt_secs: f32) {
         // Debounced AC state; a confirmed change applies the AC / battery rules.
         if let Some(ac) = sys::on_ac() {
             if self.ac_pending.0 != Some(ac) {
@@ -479,21 +750,7 @@ impl Core {
             }
             if self.ac_pending.1 >= 2 && self.on_ac != Some(ac) {
                 self.on_ac = Some(ac);
-                let (p, f) = if ac {
-                    (self.s.power_on_ac, self.s.fan_on_ac)
-                } else {
-                    (self.s.power_on_battery, self.s.fan_on_battery)
-                };
-                if p.is_some() || f.is_some() {
-                    state::update(|s| {
-                        if let Some(p) = p {
-                            s.power = p;
-                        }
-                        if let Some(f) = f {
-                            s.fan = f;
-                        }
-                    });
-                }
+                self.apply_ac_rules(ac);
             }
         }
 
@@ -501,14 +758,51 @@ impl Core {
         self.rpm = [self.acer.cpu_fan_rpm(), self.acer.gpu_fan_rpm()];
         let hot = self.temps[0].max(self.temps[1]);
         let eff = self.effective();
-        self.smoothed = self
-            .fans
-            .observe(hot, matches!(eff.fan, FanKind::Fixed | FanKind::Curve));
+        self.smoothed = self.fans.observe(
+            hot,
+            matches!(eff.fan, FanKind::Fixed | FanKind::Curve),
+            dt_secs,
+        );
         self.sensor_fail = if hot == 0 { self.sensor_fail + 1 } else { 0 };
 
-        let rivals = sys::rivals();
+        let visible = state::shared().window_visible;
+        let rivals = if visible && self.last_rivals.is_none_or(|t| t.elapsed() >= RIVALS_EVERY) {
+            self.last_rivals = Some(Instant::now());
+            Some(sys::rivals())
+        } else {
+            None
+        };
+        let desired_tune = crate::turbo::profile_for(
+            eff.power,
+            self.s.tune_power_plan,
+            self.s.turbo_off_quiet,
+            self.s.turbo_off_battery,
+            self.s.quiet_cpu_mhz,
+        );
+        let on_ac = self.on_ac.unwrap_or(true);
+        let now = Instant::now();
+        self.recent_temps
+            .push_back((now, self.temps[0], self.temps[1]));
+        while self.recent_temps.len() > 1
+            && self
+                .recent_temps
+                .front()
+                .is_some_and(|(t, _, _)| now - *t > Duration::from_secs(6))
+        {
+            self.recent_temps.pop_front();
+        }
+        let n = self.recent_temps.len().max(1) as u32;
+        let (c, g) = self
+            .recent_temps
+            .iter()
+            .fold((0u32, 0u32), |(c, g), &(_, tc, tg)| (c + tc, g + tg));
+        let avg_cpu = (c + n / 2) / n;
+        let avg_gpu = (g + n / 2) / n;
+
         let mut sh = state::shared();
-        sh.caps.rivals = rivals;
+        if let Some(r) = rivals {
+            sh.caps.rivals = r;
+        }
         if sh.history.len() >= HISTORY_LEN {
             sh.history.pop_front();
         }
@@ -518,25 +812,19 @@ impl Core {
             cpu_rpm: self.rpm[0] as u16,
             gpu_rpm: self.rpm[1] as u16,
         });
-        // The shown temperature is the mean of the last 6 s. The EC reports the hottest core right now, and
-        // the 275HX jumps to 85-95 °C for a second on any burst (an app starting), which read as a wrong sensor.
-        let recent = sh.history.iter().rev().take(3);
-        let n = recent.len().max(1) as u32;
-        let (c, g) = recent.fold((0u32, 0u32), |(c, g), s| {
-            (c + s.cpu_temp as u32, g + s.gpu_temp as u32)
-        });
         let t = &mut sh.tele;
-        t.cpu_temp = (c + n / 2) / n;
-        t.gpu_temp = (g + n / 2) / n;
+        t.cpu_temp = avg_cpu;
+        t.gpu_temp = avg_gpu;
         t.cpu_rpm = self.rpm[0];
         t.gpu_rpm = self.rpm[1];
-        t.on_ac = self.on_ac.unwrap_or(true);
+        t.on_ac = on_ac;
         t.power = eff.power;
         t.fan_text = match eff.fan {
             FanKind::AutoPlus => format!("Auto +{}%", self.s.boost),
             k => k.name().to_string(),
         };
         t.turbo_off = !self.turbo_allowed(eff.power);
+        t.power_tune = desired_tune.map(|p| p.summary(on_ac)).unwrap_or_default();
         t.notes.clear();
         if eff.fan == FanKind::AutoPlus && self.fans.ignored {
             t.notes
@@ -555,12 +843,26 @@ impl Core {
             t.notes
                 .push("Auto+ is learning this temperature: the fans run Auto for now".into());
         }
+        let tray_sig = (
+            t.cpu_temp,
+            t.gpu_temp,
+            t.power,
+            t.fan_text.clone(),
+            t.on_ac,
+        );
+        let notify = tray_sig != self.last_tray_sig;
+        if notify {
+            self.last_tray_sig = tray_sig;
+        }
         drop(sh);
+        if notify {
+            state::notify_tray();
+        }
         state::repaint();
     }
 
     /// Power, fans, refresh rate, battery and firmware switches.
-    fn apply_slow(&mut self) {
+    fn apply_slow(&mut self, dt_secs: f32) {
         let eff = self.effective();
 
         if self.applied.power != Some(eff.power) && self.acer.set_power(eff.power) {
@@ -609,9 +911,13 @@ impl Core {
             self.applied.fan_hw = Some(hw);
             self.applied.duty = None;
         }
-        if hw == FanHw::Auto && (eff.fan == FanKind::Auto || learning) {
-            self.fans
-                .learn(eff.power, self.temps[0].max(self.temps[1]), self.rpm);
+        if hw == FanHw::Auto && (eff.fan == FanKind::Auto || learning) && dt_secs > 0.0 {
+            self.fans.learn(
+                eff.power,
+                self.temps[0].max(self.temps[1]),
+                self.rpm,
+                dt_secs,
+            );
         }
         if hw == FanHw::Custom {
             let t = self.smoothed;
@@ -626,25 +932,56 @@ impl Core {
                     .fans
                     .boost_step(eff.power, t, self.rpm, self.s.boost, fallback),
             };
-            if self.applied.duty != Some(duty) && self.acer.set_fan_speed(duty[0], duty[1]) {
-                let jump = self
-                    .applied
-                    .duty
-                    .is_none_or(|d| d[0].abs_diff(duty[0]) >= 5 || d[1].abs_diff(duty[1]) >= 5);
-                if jump {
-                    crate::diag::log(format!(
-                        "Duty {}/{}% at {}/{} rpm, {:.0}°C",
-                        duty[0], duty[1], self.rpm[0], self.rpm[1], t
-                    ));
+            let should_send = match self.applied.duty {
+                None => true,
+                Some(prev) if eff.fan == FanKind::AutoPlus => {
+                    prev != duty
+                        && (duty[0] == 0
+                            || duty[1] == 0
+                            || duty[0] == 100
+                            || duty[1] == 100
+                            || prev[0].abs_diff(duty[0]) >= 2
+                            || prev[1].abs_diff(duty[1]) >= 2)
                 }
-                self.applied.duty = Some(duty);
+                Some(prev) => prev != duty,
+            };
+            if should_send {
+                let now = Instant::now();
+                if self.applied.duty.is_some()
+                    && now.duration_since(self.last_fan_duty_send) < FAN_DUTY_MIN_INTERVAL
+                {
+                    self.fan_duty_deferred = true;
+                } else {
+                    self.fan_duty_deferred = false;
+                    if self.acer.set_fan_speed(duty[0], duty[1]) {
+                        self.last_fan_duty_send = now;
+                        let jump = self.applied.duty.is_none_or(|d| {
+                            d[0].abs_diff(duty[0]) >= 5 || d[1].abs_diff(duty[1]) >= 5
+                        });
+                        if jump {
+                            crate::diag::log(format!(
+                                "Duty {}/{}% at {}/{} rpm, {:.0}°C",
+                                duty[0], duty[1], self.rpm[0], self.rpm[1], t
+                            ));
+                        }
+                        self.applied.duty = Some(duty);
+                    }
+                }
+            } else {
+                self.fan_duty_deferred = false;
             }
         }
 
-        if self.applied.refresh_max != Some(eff.refresh_max) {
+        if self.applied.refresh_max != Some(eff.refresh_max)
+            && self.refresh_retry_at.is_none_or(|t| Instant::now() >= t)
+        {
             let hz = if eff.refresh_max { sys::max_hz() } else { 60 };
-            sys::set_hz(hz);
-            self.applied.refresh_max = Some(eff.refresh_max);
+            if sys::set_hz(hz) {
+                self.applied.refresh_max = Some(eff.refresh_max);
+                self.refresh_retry_at = None;
+            } else {
+                self.refresh_retry_at = Some(Instant::now() + Duration::from_secs(30));
+            }
         }
 
         // The limit is resent now and then: firmware updates and battery swaps have been seen to clear it.
@@ -697,56 +1034,65 @@ impl Core {
             state::shared().caps.overdrive = Some(on);
         }
 
-        let turbo = self.turbo_allowed(eff.power);
-        if self.applied.turbo != Some(turbo) {
-            if crate::turbo::set_allowed(turbo) {
-                crate::diag::log(format!(
-                    "CPU turbo {}",
-                    if turbo { "allowed" } else { "off" }
-                ));
-            }
-            self.applied.turbo = Some(turbo);
-        }
-    }
-
-    /// Darkens the screen 0.7 s after the request (so releasing the hotkey does not end it): brightness 0
-    /// under a black overlay, display and machine kept on. Not a display power-off: see dark.rs.
-    /// Ends at the next keyboard or mouse input.
-    fn screen_off_step(&mut self) {
-        let Some(since) = self.screen_off else { return };
-        match self.screen_off_input {
-            None if since.elapsed() >= Duration::from_millis(700) => {
-                // Brightness is touched only when it reads as a real value: a panel that reports 0 would
-                // otherwise be "restored" to black. Without it the overlay alone darkens the screen.
-                if let Some(b) = self.acer.get_brightness().filter(|&b| b > 0) {
-                    crate::dark::save_brightness(b);
-                    self.acer.set_brightness(0);
+        let desired = crate::turbo::profile_for(
+            eff.power,
+            self.s.tune_power_plan,
+            self.s.turbo_off_quiet,
+            self.s.turbo_off_battery,
+            self.s.quiet_cpu_mhz,
+        );
+        if self.applied.power_profile != Some(desired) {
+            let on_ac = self.on_ac.unwrap_or(true);
+            match &desired {
+                Some(p) => {
+                    if crate::turbo::apply(p) {
+                        crate::diag::log(format!("Power tune: {}", p.summary(on_ac)));
+                    } else {
+                        crate::diag::log("Power tune: apply failed");
+                    }
                 }
-                crate::dark::show_overlay();
-                crate::dark::taskbars(false);
-                crate::dark::cursor(false);
-                sys::keep_awake(true);
-                self.screen_off_input = Some(sys::last_input_tick());
-                state::shared().tele.screen_off = true;
-                crate::diag::log("Screen dark");
+                None => {
+                    if crate::turbo::restore() {
+                        crate::diag::log("Power tune: restored Windows defaults");
+                    }
+                }
             }
-            Some(at) if sys::last_input_tick() != at => self.end_dark(),
-            _ => {}
+            self.applied.power_profile = Some(desired);
+            let mut sh = state::shared();
+            sh.tele.turbo_off = !self.turbo_allowed(eff.power);
+            sh.tele.power_tune = desired.map(|p| p.summary(on_ac)).unwrap_or_default();
+        }
+
+        let on_ac = self.on_ac.unwrap_or(true);
+        let desired_uv = if self.s.gpu_undervolt_sync && crate::gpu::afterburner_path().is_some() {
+            crate::gpu::undervolt_profile_for(eff.power, on_ac)
+        } else {
+            None
+        };
+        if self.applied.gpu_uv_profile != Some(desired_uv) {
+            if let Some(p) = desired_uv {
+                if crate::gpu::apply_afterburner_profile(p) {
+                    crate::diag::log(format!("GPU undervolt: Profile {p}"));
+                } else {
+                    crate::diag::log(format!("GPU undervolt: failed to start Profile {p}"));
+                }
+            } else if matches!(self.applied.gpu_uv_profile, Some(Some(_))) {
+                crate::diag::log("GPU undervolt: skipped (Eco/battery)");
+            }
+            self.applied.gpu_uv_profile = Some(desired_uv);
+            state::shared().tele.gpu_uv_profile = desired_uv;
         }
     }
 
     fn end_dark(&mut self) {
-        crate::dark::hide_overlay();
-        crate::dark::taskbars(true);
-        crate::dark::cursor(true);
+        crate::dark::stop();
         if let Some(b) = crate::dark::take_saved_brightness() {
             self.acer.set_brightness(b);
         }
-        sys::keep_awake(false);
         self.key_resend_until = Some(Instant::now() + Duration::from_secs(3));
-        self.screen_off = None;
-        self.screen_off_input = None;
+        self.screen_off = false;
         state::shared().tele.screen_off = false;
+        state::repaint();
     }
 
     fn turbo_allowed(&self, power: u8) -> bool {
@@ -755,10 +1101,9 @@ impl Core {
         !(quiet || battery)
     }
 
-    /// Processes holding the NVIDIA GPU, every 10 s while on battery or while the window is open.
+    /// Processes holding the NVIDIA GPU, polled only while the window is visible (every 10 s).
     fn poll_gpu_users(&mut self, window_visible: bool) {
-        let on_battery = self.on_ac == Some(false);
-        if !on_battery && !window_visible {
+        if !window_visible {
             return;
         }
         if self
@@ -770,7 +1115,13 @@ impl Core {
         self.last_gpu_poll = Some(Instant::now());
         if self.gpu_users.is_none() && !self.gpu_users_tried {
             self.gpu_users_tried = true;
-            self.gpu_users = crate::gpu::GpuUsers::new();
+            let _ = std::thread::Builder::new()
+                .name("gpu-pdh-init".into())
+                .spawn(|| {
+                    let users = crate::gpu::GpuUsers::new();
+                    state::send(Cmd::GpuUsersReady(users));
+                });
+            return;
         }
         let Some(users) = self.gpu_users.as_mut() else {
             return;
@@ -797,7 +1148,7 @@ impl Core {
         state::shared().tele.rtx_apps = apps;
     }
 
-    /// One 2 s step of the fan test. Returns true while the test owns the fans.
+    /// One step of the fan test. Returns true while the test owns the fans.
     fn fan_test_step(&mut self) -> bool {
         let Some(t) = self.fan_test.as_mut() else {
             return false;
@@ -853,12 +1204,17 @@ impl Core {
 
     fn apply_lighting(&mut self) {
         let now = Instant::now();
-        let resend =
-            self.screen_off_input.is_some() || self.key_resend_until.is_some_and(|t| now < t);
-        if resend && now - self.last_key_resend >= Duration::from_millis(500) {
+        let dt = now.duration_since(self.last_light_tick).as_secs_f32();
+        self.last_light_tick = now;
+
+        let resend = self.screen_off || self.key_resend_until.is_some_and(|t| now < t);
+        let forced_resend = if resend && now - self.last_key_resend >= Duration::from_millis(500) {
             self.last_key_resend = now;
             self.applied.lights[2] = None;
-        }
+            true
+        } else {
+            false
+        };
         let Some(ene) = &self.ene else { return };
         let eff = self.effective();
         let l = &self.s.lighting;
@@ -867,22 +1223,50 @@ impl Core {
         let idle =
             l.idle_off && self.game.is_none() && sys::idle_seconds() >= l.idle_minutes as u32 * 60;
         let target = if idle || eff.lights_off { 0.0 } else { 1.0 };
-        // Fade out over about a second; back on at once.
+        // Fade out over ~1 s; back on at once.
         self.level = if target > self.level {
             target
         } else {
-            (self.level - 0.1).max(target)
+            (self.level - dt).max(target)
         };
+
+        let temp = self.temps[0].max(self.temps[1]);
+        let key = LightKey {
+            version: self.s_version,
+            effect: eff.effect,
+            color: eff.color,
+            lights_off: eff.lights_off,
+            level_pct: (self.level * 100.0).round() as u8,
+            temp_step: if eff.effect == Effect::Temperature {
+                temp / 2
+            } else {
+                0
+            },
+            power: eff.power,
+        };
+        if !forced_resend && self.light_key.as_ref() == Some(&key) {
+            self.light_deferred = false;
+            return;
+        }
+        if !forced_resend
+            && !eff.lights_off
+            && now.duration_since(self.last_light_send) < LIGHT_MIN_INTERVAL
+        {
+            self.light_deferred = true;
+            return;
+        }
+        self.light_deferred = false;
 
         let moment = Moment {
             effect: eff.effect,
             color: eff.color,
             level: self.level,
-            temp: self.temps[0].max(self.temps[1]),
+            temp,
             power: eff.power,
         };
         let wanted = lighting::reports(l, &moment);
         let mut failed = [false; 4];
+        let mut sent_any = false;
         for (i, list) in wanted.into_iter().enumerate() {
             if list.is_empty()
                 || self.dead_lights[i]
@@ -893,25 +1277,34 @@ impl Core {
             if list.iter().all(|r| ene.send(r)) {
                 self.applied.lights[i] = Some(list);
                 self.light_fails[i] = 0;
+                sent_any = true;
             } else {
                 failed[i] = true;
             }
         }
+        if sent_any {
+            self.last_light_send = now;
+        }
         // The handle goes stale across sleep or a driver restart: reopen, at most every 5 s. A device that
         // still refuses after three reopens is a part this model lacks: stop writing to it.
-        if failed.contains(&true) && self.ene_retry.elapsed() > Duration::from_secs(5) {
-            for (i, &f) in failed.iter().enumerate() {
-                if f {
-                    self.light_fails[i] += 1;
-                    if self.light_fails[i] >= 3 {
-                        self.dead_lights[i] = true;
-                        crate::diag::log(format!("Lighting device {i} refuses writes; left alone"));
+        if failed.contains(&true) {
+            if self.ene_retry.elapsed() > Duration::from_secs(5) {
+                for (i, &f) in failed.iter().enumerate() {
+                    if f {
+                        self.light_fails[i] += 1;
+                        if self.light_fails[i] >= 3 {
+                            self.dead_lights[i] = true;
+                            crate::diag::log(format!("Lighting device {i} refuses writes; left alone"));
+                        }
                     }
                 }
+                self.ene_retry = Instant::now();
+                self.ene = Ene::open();
+                self.applied.lights = Default::default();
+                self.light_key = None;
             }
-            self.ene_retry = Instant::now();
-            self.ene = Ene::open();
-            self.applied.lights = Default::default();
+        } else {
+            self.light_key = Some(key);
         }
     }
 }
@@ -920,18 +1313,19 @@ impl Core {
 /// have moved, or the task may still start the C# app this replaces), removed when off. Returns whether
 /// the task now starts this exe.
 fn sync_startup(want: bool) -> bool {
-    if sys::remove_legacy_task() {
-        state::log("Removed the old PredatorControl logon task");
-    }
     let (exists, ours) = sys::startup_state();
     if want && !ours {
         if sys::set_startup(true) {
             state::log("Start with Windows: logon task set to this exe");
-        } else {
-            state::log("Could not create the logon task");
+            return sys::startup_state().1;
         }
+        state::log("Could not create the logon task");
+        return false;
     } else if !want && exists && ours {
-        sys::set_startup(false);
+        if sys::set_startup(false) {
+            return false;
+        }
+        return sys::startup_state().1;
     }
-    sys::startup_state().1
+    ours
 }

@@ -222,11 +222,18 @@ impl Acer {
 
     /// Panel brightness 0-100, through Windows' own WMI brightness classes (same namespace).
     pub fn get_brightness(&mut self) -> Option<u8> {
-        self.wmi
-            .as_mut()?
-            .get_u64("WmiMonitorBrightness", "CurrentBrightness")
-            .ok()
-            .map(|v| v.min(100) as u8)
+        for attempt in 0..2 {
+            let Some(w) = self.wmi.as_mut() else {
+                self.reconnect();
+                continue;
+            };
+            match w.get_u64("WmiMonitorBrightness", "CurrentBrightness") {
+                Ok(v) => return Some(v.min(100) as u8),
+                Err(_) if attempt == 0 => self.reconnect(),
+                Err(_) => return None,
+            }
+        }
+        None
     }
 
     pub fn set_brightness(&mut self, v: u8) -> bool {
@@ -309,7 +316,13 @@ impl Acer {
 
     /// Windows' own power slider follows the Acer profile (efficiency / balanced / performance overlay).
     pub fn sync_windows_overlay(mode: u8) {
-        use windows::core::GUID;
+        use std::sync::OnceLock;
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows::core::{GUID, s, w};
+
+        type SetOverlay = unsafe extern "system" fn(*const GUID) -> u32;
+        static FN: OnceLock<Option<SetOverlay>> = OnceLock::new();
+
         let guid = match mode {
             power::QUIET | power::ECO => GUID::from_u128(0x961cc777_2547_4f9d_8174_7d86181b8a7a),
             power::PERFORMANCE | power::TURBO => {
@@ -317,18 +330,21 @@ impl Acer {
             }
             _ => GUID::zeroed(),
         };
-        // Undocumented and missing from the import library: looked up at run time.
-        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        use windows::core::{s, w};
-        type SetOverlay = unsafe extern "system" fn(*const GUID) -> u32;
-        unsafe {
-            let Ok(lib) = LoadLibraryW(w!("powrprof.dll")) else {
-                return;
-            };
-            if let Some(f) = GetProcAddress(lib, s!("PowerSetActiveOverlayScheme")) {
-                let f: SetOverlay = std::mem::transmute(f);
+        let f = FN.get_or_init(|| unsafe {
+            let lib = LoadLibraryW(w!("powrprof.dll")).ok()?;
+            GetProcAddress(lib, s!("PowerSetActiveOverlayScheme"))
+                .map(|p| std::mem::transmute::<_, SetOverlay>(p))
+        });
+        if let Some(f) = f {
+            unsafe {
                 f(&guid);
             }
         }
+    }
+}
+
+impl Default for Acer {
+    fn default() -> Self {
+        Self::new()
     }
 }

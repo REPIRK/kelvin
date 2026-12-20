@@ -1,32 +1,117 @@
-//! The tray icon, on its own thread with its own message loop, so it keeps working while the window is
-//! hidden (eframe does not run frames for a hidden window). The icon shows the hotter of CPU/GPU.
+//! The tray icon, on its own thread with its own message loop and hidden message window, so it
+//! keeps working while the main window is hidden and receives `WM_POWERBROADCAST` events directly.
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{GetCurrentThreadId, INFINITE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-    TranslateMessage, WM_HOTKEY,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG,
+    MsgWaitForMultipleObjects, PM_REMOVE, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC,
+    PeekMessageW, PostQuitMessage, PostThreadMessageW, QS_ALLINPUT, RegisterClassW,
+    TranslateMessage, WM_APP, WM_HOTKEY, WM_INPUT, WM_POWERBROADCAST, WM_QUIT, WNDCLASSW,
+    WINDOW_EX_STYLE, WINDOW_STYLE,
 };
+use windows::core::PCWSTR;
 
 use crate::acer::power;
 use crate::lighting::temp_color;
 use crate::settings::FanKind;
-use crate::state::{self, Cmd};
-use crate::window;
+use crate::state::{self, Cmd, WM_APP_TRAY_SYNC};
+use crate::window::{self, MSG_WINDOW_CLASS, WM_APP_SHOW};
+
+const WM_APP_QUIT: u32 = WM_APP + 3;
+
+static TRAY_HANDLE: OnceLock<Mutex<Option<JoinHandle<()>>>> = OnceLock::new();
+static TRAY_TID: AtomicU32 = AtomicU32::new(0);
+static QUITTING: AtomicBool = AtomicBool::new(false);
 
 pub fn spawn() {
-    std::thread::Builder::new()
-        .name("tray".into())
-        .spawn(run)
-        .ok();
+    if let Ok(h) = std::thread::Builder::new().name("tray".into()).spawn(run) {
+        let m = TRAY_HANDLE.get_or_init(|| Mutex::new(None));
+        *m.lock().unwrap_or_else(|p| p.into_inner()) = Some(h);
+    }
+}
+
+unsafe extern "system" fn msg_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_INPUT => {
+                crate::keys::handle_raw_input(lp);
+                LRESULT(0)
+            }
+            WM_POWERBROADCAST => {
+                match wp.0 as u32 {
+                    PBT_APMRESUMEAUTOMATIC => state::send(Cmd::ResumedFromSleep),
+                    PBT_APMPOWERSTATUSCHANGE => state::send(Cmd::PowerStatusChanged),
+                    _ => {}
+                }
+                LRESULT(1)
+            }
+            WM_APP_SHOW => {
+                window::show();
+                LRESULT(0)
+            }
+            WM_APP_QUIT => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+fn create_message_window() -> Option<HWND> {
+    unsafe {
+        let module = GetModuleHandleW(None).ok()?;
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(msg_wndproc),
+            hInstance: module.into(),
+            lpszClassName: MSG_WINDOW_CLASS,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            MSG_WINDOW_CLASS,
+            PCWSTR::null(),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(module.into()),
+            None,
+        )
+        .ok()
+    }
 }
 
 fn run() {
+    let tid = unsafe { GetCurrentThreadId() };
+    TRAY_TID.store(tid, Ordering::Release);
+    state::set_tray_thread(tid);
+    let msg_hwnd = create_message_window();
+    if let Some(h) = msg_hwnd {
+        crate::keys::register_raw_input(h);
+    }
+
     let power_items: Vec<(u8, CheckMenuItem)> = power::ALL
         .iter()
         .map(|&p| (p, CheckMenuItem::new(power::name(p), true, false, None)))
@@ -78,30 +163,44 @@ fn run() {
         .with_icon(app_icon().unwrap_or_else(|| temp_icon(0)))
         .build()
     else {
+        if let Some(h) = msg_hwnd {
+            unsafe {
+                let _ = DestroyWindow(h);
+            }
+        }
         return;
     };
 
     let mut shown_temp: Option<u32> = None;
     let mut shown_version = u64::MAX;
+    let mut shown_on_ac: Option<bool> = None;
     let mut shown_tip = String::new();
     let mut hotkeys_on = false;
+    let mut exit_from_menu = false;
+
     loop {
+        let mut quit_loop = false;
         unsafe {
-            MsgWaitForMultipleObjects(None, false, 500, QS_ALLINPUT);
+            MsgWaitForMultipleObjects(None, false, INFINITE, QS_ALLINPUT);
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    quit_loop = true;
+                    break;
+                }
                 if msg.message == WM_HOTKEY {
                     hotkey(msg.wParam.0 as i32);
+                    continue;
+                }
+                if msg.message == WM_APP_TRAY_SYNC {
                     continue;
                 }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
-        let want_hotkeys = state::shared().settings.hotkeys;
-        if want_hotkeys != hotkeys_on {
-            hotkeys_on = want_hotkeys;
-            set_hotkeys(want_hotkeys);
+        if quit_loop {
+            break;
         }
 
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
@@ -119,9 +218,11 @@ fn run() {
             if id == open.id() {
                 window::show();
             } else if id == screen.id() {
-                state::send(Cmd::ScreenOff);
+                state::send(Cmd::ScreenOff { from_hotkey: false });
             } else if id == exit.id() {
-                quit();
+                exit_from_menu = true;
+                quit_loop = true;
+                break;
             } else if id == lights_off.id() {
                 state::update(|s| s.lighting.enabled = !s.lighting.enabled);
             } else if id == logo.id() {
@@ -136,26 +237,62 @@ fn run() {
             // A clicked check item toggles itself; force a resync below.
             shown_version = u64::MAX;
         }
-
-        let (version, settings, tele) = {
-            let s = state::shared();
-            (s.version, s.settings.clone(), s.tele.clone())
-        };
-        if version != shown_version {
-            shown_version = version;
-            for (p, i) in &power_items {
-                i.set_checked(*p == settings.power);
-                i.set_enabled(power::allowed(*p, tele.on_ac));
-            }
-            for (k, i) in &fan_items {
-                i.set_checked(*k == settings.fan);
-            }
-            lights_off.set_checked(!settings.lighting.enabled);
-            logo.set_checked(settings.lighting.logo_on);
+        if quit_loop {
+            break;
         }
 
-        let hot = tele.cpu_temp.max(tele.gpu_temp);
-        let want = (settings.tray_shows_temp && hot > 0).then_some(hot.min(99));
+        let (
+            version,
+            hotkeys,
+            s_power,
+            s_fan,
+            lights_enabled,
+            logo_on,
+            tray_shows_temp,
+            cpu_temp,
+            gpu_temp,
+            on_ac,
+            t_power,
+            fan_text,
+        ) = {
+            let s = state::shared();
+            (
+                s.version,
+                s.settings.hotkeys,
+                s.settings.power,
+                s.settings.fan,
+                s.settings.lighting.enabled,
+                s.settings.lighting.logo_on,
+                s.settings.tray_shows_temp,
+                s.tele.cpu_temp,
+                s.tele.gpu_temp,
+                s.tele.on_ac,
+                s.tele.power,
+                s.tele.fan_text.clone(),
+            )
+        };
+
+        if hotkeys != hotkeys_on {
+            hotkeys_on = hotkeys;
+            set_hotkeys(hotkeys);
+        }
+
+        if version != shown_version || shown_on_ac != Some(on_ac) {
+            shown_version = version;
+            shown_on_ac = Some(on_ac);
+            for (p, i) in &power_items {
+                i.set_checked(*p == s_power);
+                i.set_enabled(power::allowed(*p, on_ac));
+            }
+            for (k, i) in &fan_items {
+                i.set_checked(*k == s_fan);
+            }
+            lights_off.set_checked(!lights_enabled);
+            logo.set_checked(logo_on);
+        }
+
+        let hot = cpu_temp.max(gpu_temp);
+        let want = (tray_shows_temp && hot > 0).then_some(hot.min(99));
         if want != shown_temp {
             shown_temp = want;
             let icon = match want {
@@ -166,15 +303,31 @@ fn run() {
         }
         let tip = format!(
             "Kelvin\nCPU {}°C  GPU {}°C\n{} · fans {}",
-            tele.cpu_temp,
-            tele.gpu_temp,
-            power::name(tele.power),
-            tele.fan_text
+            cpu_temp,
+            gpu_temp,
+            power::name(t_power),
+            fan_text
         );
         if tip != shown_tip {
             let _ = tray.set_tooltip(Some(&tip));
             shown_tip = tip;
         }
+    }
+
+    if hotkeys_on {
+        set_hotkeys(false);
+    }
+    if let Some(h) = msg_hwnd {
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+    }
+    drop(tray);
+    state::set_tray_thread(0);
+    TRAY_TID.store(0, Ordering::Release);
+
+    if exit_from_menu {
+        shutdown_core_and_exit();
     }
 }
 
@@ -201,22 +354,74 @@ fn set_hotkeys(on: bool) {
 fn hotkey(id: i32) {
     match id {
         1 => state::send(Cmd::CyclePower),
-        2 => state::update(|s| {
-            s.fan = match s.fan {
-                FanKind::Auto => FanKind::AutoPlus,
-                FanKind::AutoPlus => FanKind::Max,
-                _ => FanKind::Auto,
+        2 => {
+            let mut next_label = String::new();
+            let mut osd_on = false;
+            state::update(|s| {
+                s.fan = match s.fan {
+                    FanKind::Auto => FanKind::AutoPlus,
+                    FanKind::AutoPlus => FanKind::Max,
+                    _ => FanKind::Auto,
+                };
+                next_label = match s.fan {
+                    FanKind::AutoPlus => format!("Auto +{}%", s.boost),
+                    k => k.name().to_string(),
+                };
+                osd_on = s.osd_enabled;
+            });
+            if osd_on {
+                crate::osd::show("Fans", Some(next_label), None);
             }
-        }),
-        3 => state::update(|s| s.lighting.enabled = !s.lighting.enabled),
+        }
+        3 => {
+            let mut enabled = false;
+            let mut osd_on = false;
+            state::update(|s| {
+                s.lighting.enabled = !s.lighting.enabled;
+                enabled = s.lighting.enabled;
+                osd_on = s.osd_enabled;
+            });
+            if osd_on {
+                crate::osd::show(
+                    "Lighting",
+                    Some(if enabled { "On" } else { "Off" }.to_string()),
+                    None,
+                );
+            }
+        }
         4 => window::toggle(),
-        5 => state::send(Cmd::ScreenOff),
+        5 => state::send(Cmd::ScreenOff { from_hotkey: true }),
         _ => {}
     }
 }
 
-/// Restores the fans, saves, and ends the process (the window may be hidden and not running frames).
+fn shutdown_core_and_exit() -> ! {
+    if !QUITTING.swap(true, Ordering::AcqRel) {
+        crate::osd::quit();
+        let (tx, rx) = std::sync::mpsc::channel();
+        state::send(Cmd::Shutdown(tx));
+        let _ = rx.recv_timeout(Duration::from_secs(5));
+    }
+    std::process::exit(0);
+}
+
+/// Restores the fans, saves, drops the tray icon cleanly, and ends the process.
 pub fn quit() {
+    if QUITTING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    crate::osd::quit();
+    let tid = TRAY_TID.load(Ordering::Acquire);
+    if tid != 0 && tid != unsafe { GetCurrentThreadId() } {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(m) = TRAY_HANDLE.get()
+            && let Some(h) = m.lock().unwrap_or_else(|p| p.into_inner()).take()
+        {
+            let _ = h.join();
+        }
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     state::send(Cmd::Shutdown(tx));
     let _ = rx.recv_timeout(Duration::from_secs(5));

@@ -3,37 +3,20 @@
 
 #![allow(dead_code)]
 
-#[path = "../src/acer.rs"]
-mod acer;
-#[path = "../src/diag.rs"]
-mod diag;
-#[path = "../src/ene.rs"]
-mod ene;
-#[path = "../src/lighting.rs"]
-mod lighting;
-#[path = "../src/settings.rs"]
-mod settings;
-#[path = "../src/state.rs"]
-mod state;
-#[path = "../src/sys.rs"]
-mod sys;
-#[path = "../src/ui.rs"]
-mod ui;
-#[path = "../src/window.rs"]
-mod window;
-#[path = "../src/wmi.rs"]
-mod wmi;
-
 use eframe::egui;
+use kelvin::{acer, settings, state, ui};
 use settings::{Effect, FanKind, Settings};
 use state::Sample;
 
 const NAMES: [&str; 3] = ["main", "light", "settings"];
 
 fn demo_state() {
-    let mut s = Settings::default();
-    s.fan = FanKind::AutoPlus;
-    s.boost = 20;
+    let mut s = Settings {
+        fan: FanKind::AutoPlus,
+        boost: 20,
+        battery_limit: true,
+        ..Default::default()
+    };
     s.lighting.effect = Effect::Static;
     s.lighting.same_color = false;
     s.lighting.zones = [
@@ -43,7 +26,6 @@ fn demo_state() {
         [150, 70, 255],
     ];
     s.lighting.logo_color = [0, 200, 170];
-    s.battery_limit = true;
     let (tx, _rx) = std::sync::mpsc::channel();
     state::init(s, tx);
     let mut sh = state::shared();
