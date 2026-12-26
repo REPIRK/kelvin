@@ -138,6 +138,7 @@ pub struct App {
     open_game: Option<usize>,
     candidates_loaded: bool,
     last_minimized: bool,
+    monitor_closed: bool,
 }
 
 impl App {
@@ -992,7 +993,12 @@ impl App {
 
         rule(ui);
         heading(ui, "App");
-        note(ui, "Manage the read-only monitor in Windows Settings → Apps → Startup.");
+        if ui.button("Startup settings in Kelvin Monitor").clicked() {
+            self.monitor_closed = !monitor::open_existing();
+        }
+        if self.monitor_closed {
+            note(ui, "Open Kelvin.exe normally to manage startup.");
+        }
         switch(ui, &mut s.hotkeys, "Shortcuts");
         if s.hotkeys {
             note(

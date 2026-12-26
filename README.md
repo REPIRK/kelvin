@@ -17,6 +17,7 @@ in PowerShell from that folder and compare the result with the checksum from the
 | --- | --- | --- |
 | Check CPU load, memory, battery and display refresh rate | Open **Kelvin Monitor** by running `Kelvin.exe` | Standard user |
 | Keep a build, download or AI agent running overnight | Select **Dim & stay awake** | Standard user |
+| Start Monitor in the system tray when you sign in | Choose **Start with Windows → Add shortcut** | Standard user |
 | Control fans, lighting and power modes | Close PredatorSense and other fan controllers, then select **Start hardware control** | Administrator approval |
 
 <p align="center">
@@ -26,8 +27,8 @@ in PowerShell from that folder and compare the result with the checksum from the
 
 ### Reinstall or upgrade
 
-1. Close Kelvin Monitor. If the controller is running, right-click its tray icon and choose **Exit**.
-   Closing the controller window only hides it.
+1. Choose **Exit Monitor** in Kelvin Monitor or its tray menu. In 2.5.0, close the Monitor window.
+   If hardware control is running, right-click its separate tray icon and choose **Exit**.
 2. Replace `Kelvin.exe` in the same folder so existing shortcuts still work. Keep
    `%LOCALAPPDATA%\Kelvin` intact. It holds your settings and learned fan speeds.
 3. Open the new copy. If you see **Hardware control is running**, check the tray for a controller
@@ -37,14 +38,21 @@ Upgrading from 2.4.x? Check **Task Scheduler Library** for a task named **Kelvin
 only after confirming that it starts your older Kelvin executable with `-hidden`.
 Kelvin 2.5 ignores that legacy argument.
 
-### Start with Windows
+### Start with Windows and use the tray
 
-In Kelvin Monitor, expand **Start with Windows** and select **Startup folder**.
-Place a normal shortcut to `Kelvin.exe` there. Open **Startup apps** to check or disable it.
-Remove the shortcut to stop launching Kelvin at sign-in.
+Under **Start with Windows**, choose **Add shortcut**. Kelvin adds `Kelvin Monitor.lnk`
+to your Windows Startup folder. It launches `Kelvin.exe --monitor` directly in the tray.
+Choose **Remove** to delete this shortcut. Windows can disable it separately in **Startup apps**.
+If you previously created a shortcut by hand, check **Startup folder** for a duplicate.
+A shortcut without arguments opens the window.
 
-Only the monitor opens at sign-in. Hardware control requires a separate click and Windows
-approval each session. Kelvin does not register an elevated logon task.
+- **Close (×)** hides Monitor in the tray and keeps any active overnight request running.
+  Click its icon or run `Kelvin.exe` again to open the same window.
+- **Exit Monitor** stops Monitor and releases its overnight requests. You can also
+  right-click the tray icon and choose **Exit Monitor** before opening the window.
+- **Hardware control** requires a separate click and Windows approval each session.
+  It has its own tray icon and **Exit** command. From **Settings → App**, use
+  **Startup settings in Kelvin Monitor** to bring a running Monitor to the front.
 
 ## Overnight work
 
@@ -56,7 +64,7 @@ An explicit shutdown command from your task can still turn off the computer.
 | --- | --- |
 | **Use 60 Hz if available** | Temporarily lowers the primary display refresh rate. On wake, Kelvin restores the previous rate if the display configuration is unchanged. This does not set an application FPS limit. |
 | **Let desktop automation work** | Lets software-generated clicks and keystrokes marked by Windows pass through without waking the display. Kelvin asks Windows to omit the dark overlay from screen captures. |
-| **Stay awake even after the screen wakes** | Requests continuous wakefulness immediately. Uncheck it or close Kelvin Monitor to release the additional request. |
+| **Stay awake even after the screen wakes** | Requests continuous wakefulness immediately, including in the tray. Uncheck it or choose **Exit Monitor** to release the additional request. |
 
 The first two options are on by default under **Dimming options**. They apply to the current monitor
 session. The controller has its own saved options under **Settings → Screen**.

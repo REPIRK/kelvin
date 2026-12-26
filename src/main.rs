@@ -11,6 +11,7 @@ use windows::core::w;
 #[derive(Debug, PartialEq)]
 enum Mode {
     Monitor,
+    MonitorInTray,
     Control,
     Exit,
 }
@@ -20,7 +21,7 @@ fn launch_mode(args: &[std::ffi::OsString], admin: bool) -> Mode {
     match args {
         [arg] if arg == "--control" && admin => Mode::Control,
         [] => Mode::Monitor,
-        [arg] if arg == "--monitor" => Mode::Monitor,
+        [arg] if arg == "--monitor" && !admin => Mode::MonitorInTray,
         _ => Mode::Exit,
     }
 }
@@ -30,7 +31,8 @@ fn main() {
     match launch_mode(&args, unsafe { IsUserAnAdmin().as_bool() }) {
         Mode::Control => {}
         // Keep the firmware recovery panic hook out of the monitor.
-        Mode::Monitor => return ui::monitor::run(),
+        Mode::Monitor => return ui::monitor::run(false),
+        Mode::MonitorInTray => return ui::monitor::run(true),
         Mode::Exit => return,
     }
 
@@ -98,7 +100,6 @@ mod tests {
         for admin in [false, true] {
             assert_eq!(launch_mode(&[], admin), Mode::Monitor);
             assert_eq!(launch_mode(&["-hidden".into()], admin), Mode::Exit);
-            assert_eq!(launch_mode(&["--monitor".into()], admin), Mode::Monitor);
             assert_eq!(
                 launch_mode(&["--monitor".into(), "--control".into()], admin),
                 Mode::Exit
@@ -106,5 +107,14 @@ mod tests {
         }
         assert_eq!(launch_mode(&["--control".into()], false), Mode::Exit);
         assert_eq!(launch_mode(&["--control".into()], true), Mode::Control);
+    }
+
+    #[test]
+    fn startup_is_only_for_the_standard_user_monitor() {
+        assert_eq!(
+            launch_mode(&["--monitor".into()], false),
+            Mode::MonitorInTray
+        );
+        assert_eq!(launch_mode(&["--monitor".into()], true), Mode::Exit);
     }
 }
