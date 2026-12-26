@@ -19,7 +19,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::settings::data_dir;
+use crate::acer::FanHw;
+use crate::settings::{FanKind, data_dir};
 
 const MIN_TEMP: i32 = 25;
 const MAX_TEMP: i32 = 105;
@@ -111,8 +112,29 @@ impl Fans {
         }
     }
 
+    /// The GPU may be asleep. A missing CPU sensor cannot establish that the system cooled down.
+    pub fn observe_sensors(&mut self, [cpu, gpu]: [u32; 2], guarded: bool, dt_secs: f32) -> f32 {
+        if cpu == 0 && gpu < 95 {
+            self.hot_secs = 0.0;
+            self.cool_secs = 0.0;
+            return self.smoothed.unwrap_or_default();
+        }
+        self.observe(cpu.max(gpu), guarded, dt_secs)
+    }
+
+    pub fn target(&self, mode: FanKind, cpu: u32, learning: bool) -> FanHw {
+        match mode {
+            _ if self.guard => FanHw::Max,
+            FanKind::Max => FanHw::Max,
+            FanKind::Auto => FanHw::Auto,
+            _ if cpu == 0 => FanHw::Auto,
+            FanKind::AutoPlus if self.ignored || learning => FanHw::Auto,
+            _ => FanHw::Custom,
+        }
+    }
+
     /// Feeds one telemetry sample into the smoothed temperature and the guard. Returns the smoothed value.
-    pub fn observe(&mut self, temp: u32, guarded: bool, dt_secs: f32) -> f32 {
+    fn observe(&mut self, temp: u32, guarded: bool, dt_secs: f32) -> f32 {
         let dt = dt_secs.clamp(0.1, 10.0);
         let t = temp as f32;
         let s = match self.smoothed {
@@ -287,6 +309,32 @@ mod tests {
             guard: false,
             ignored: false,
         }
+    }
+
+    #[test]
+    fn missing_cpu_returns_steered_modes_to_firmware_even_with_a_live_gpu() {
+        let mut f = fresh_fans();
+        for mode in [FanKind::Fixed, FanKind::Curve, FanKind::AutoPlus] {
+            assert_eq!(f.target(mode, 0, false), FanHw::Auto);
+            assert_eq!(f.target(mode, 70, false), FanHw::Custom);
+        }
+        assert_eq!(f.target(FanKind::Max, 0, false), FanHw::Max);
+        assert_eq!(f.target(FanKind::AutoPlus, 70, true), FanHw::Auto);
+        f.ignored = true;
+        assert_eq!(f.target(FanKind::AutoPlus, 70, false), FanHw::Auto);
+    }
+
+    #[test]
+    fn no_cpu_reading_cannot_release_guard_or_count_as_cooling() {
+        let mut f = fresh_fans();
+        f.observe_sensors([96, 0], true, 10.0);
+        f.observe_sensors([80, 0], true, 6.0);
+        f.observe_sensors([0, 45], true, 10.0);
+        assert_eq!(f.target(FanKind::Fixed, 0, false), FanHw::Max);
+        f.observe_sensors([80, 0], true, 6.0);
+        assert!(f.guard);
+        f.observe_sensors([80, 0], true, 4.0);
+        assert!(!f.guard);
     }
 
     #[test]

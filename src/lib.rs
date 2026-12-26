@@ -1,4 +1,5 @@
 pub mod acer;
+pub mod awake;
 pub mod core;
 pub mod dark;
 pub mod diag;

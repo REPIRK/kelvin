@@ -130,7 +130,7 @@ fn run() {
     let lights_off = CheckMenuItem::new("Keyboard light off", true, false, None);
     let logo = CheckMenuItem::new("Lid logo light", true, false, None);
     let open = MenuItem::new("Open Kelvin", true, None);
-    let screen = MenuItem::new("Turn off the screen", true, None);
+    let screen = MenuItem::new("Dim & stay awake", true, None);
     let exit = MenuItem::new("Exit", true, None);
 
     let power_menu = Submenu::new("Power mode", true);

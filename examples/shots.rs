@@ -48,7 +48,6 @@ fn demo_state() {
     c.boot_effect = Some(true);
     c.usb_charging = Some(0);
     c.max_hz = 240;
-    c.startup = Some(true);
     c.gpu_mode = Some(1);
     c.gpu_modes = Some(7);
     c.overdrive = Some(true);

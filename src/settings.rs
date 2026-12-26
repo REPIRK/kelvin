@@ -289,6 +289,8 @@ pub struct Settings {
     pub night: Night,
 
     pub refresh_max: bool,
+    /// Temporary options for manual dimming, independent from the night schedule.
+    pub dim: crate::dark::Options,
     pub battery_limit: bool,
     /// None: leave the firmware's value.
     pub usb_charging: Option<u8>,
@@ -326,10 +328,6 @@ pub struct Settings {
     pub overdrive: Option<bool>,
     /// Sync MSI Afterburner undervolt profile with power mode (skipped on battery/Eco).
     pub gpu_undervolt_sync: bool,
-    /// A logon task starts the app hidden in the tray; kept pointing at this exe.
-    pub start_with_windows: bool,
-    /// User dismissed or completed the one-time "Start with Windows?" banner on Main.
-    pub startup_prompt_dismissed: bool,
     /// Ctrl+Alt+P / F / L / O.
     pub hotkeys: bool,
 
@@ -377,6 +375,7 @@ impl Default for Settings {
             ],
             night: Night::default(),
             refresh_max: true,
+            dim: crate::dark::Options::default(),
             battery_limit: false,
             usb_charging: None,
             fast_boot: None,
@@ -396,8 +395,6 @@ impl Default for Settings {
             battery_60hz: true,
             overdrive: None,
             gpu_undervolt_sync: true,
-            start_with_windows: false,
-            startup_prompt_dismissed: false,
             hotkeys: true,
             games_enabled: false,
             games: Vec::new(),
@@ -502,6 +499,17 @@ pub fn curve_at(curve: &[[u8; 2]], temp: f32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::{KeyAction, KeyTrigger, Settings, curve_at};
+
+    #[test]
+    fn old_startup_preferences_are_retired_without_losing_other_settings() {
+        let settings = Settings::from_json(
+            r#"{"hotkeys":false,"start_with_windows":true,"startup_prompt_dismissed":true}"#,
+        );
+        assert!(!settings.hotkeys);
+        let saved = serde_json::to_value(settings).unwrap();
+        assert!(saved.get("start_with_windows").is_none());
+        assert!(saved.get("startup_prompt_dismissed").is_none());
+    }
 
     #[test]
     fn curve_handles_empty_sorted_and_unsorted() {

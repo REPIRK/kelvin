@@ -5,11 +5,40 @@ use std::sync::mpsc;
 use kelvin::{acer, core, dark, diag, events, settings, state, tray, turbo, ui, window, wmi};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Shell::IsUserAnAdmin;
 use windows::core::w;
 
+#[derive(Debug, PartialEq)]
+enum Mode {
+    Monitor,
+    Control,
+    Exit,
+}
+
+// Old -hidden scheduled tasks must never launch an elevated dashboard.
+fn launch_mode(args: &[std::ffi::OsString], admin: bool) -> Mode {
+    match args {
+        [arg] if arg == "--control" && admin => Mode::Control,
+        [] => Mode::Monitor,
+        [arg] if arg == "--monitor" => Mode::Monitor,
+        _ => Mode::Exit,
+    }
+}
+
 fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match launch_mode(&args, unsafe { IsUserAnAdmin().as_bool() }) {
+        Mode::Control => {}
+        // Keep the firmware recovery panic hook out of the monitor.
+        Mode::Monitor => return ui::monitor::run(),
+        Mode::Exit => return,
+    }
+
     // One copy at a time; a second launch shows the first.
-    let _mutex = unsafe { CreateMutexW(None, true, w!("Local\\Kelvin")) };
+    let Ok(_mutex) = (unsafe { CreateMutexW(None, true, w!("Local\\Kelvin")) }) else {
+        window::show_other_instance();
+        return;
+    };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         window::show_other_instance();
         return;
@@ -29,10 +58,9 @@ fn main() {
     }));
 
     diag::log(format!("Start {}", env!("CARGO_PKG_VERSION")));
-    let hidden = std::env::args().any(|a| a.eq_ignore_ascii_case("-hidden"));
     let (tx, rx) = mpsc::channel();
     state::init(settings::Settings::load(), tx);
-    state::init_window_visible(!hidden);
+    state::init_window_visible(true);
 
     std::thread::Builder::new()
         .name("hardware".into())
@@ -45,8 +73,7 @@ fn main() {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(window::TITLE)
             .with_inner_size([440.0, 660.0])
-            .with_min_inner_size([400.0, 420.0])
-            .with_visible(!hidden),
+            .with_min_inner_size([400.0, 420.0]),
         ..Default::default()
     };
     let _ = eframe::run_native(
@@ -60,4 +87,24 @@ fn main() {
     );
     // eframe returns when the window really closes (Exit from the tray ends the process itself).
     tray::quit();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, launch_mode};
+
+    #[test]
+    fn controller_requires_both_explicit_mode_and_admin_rights() {
+        for admin in [false, true] {
+            assert_eq!(launch_mode(&[], admin), Mode::Monitor);
+            assert_eq!(launch_mode(&["-hidden".into()], admin), Mode::Exit);
+            assert_eq!(launch_mode(&["--monitor".into()], admin), Mode::Monitor);
+            assert_eq!(
+                launch_mode(&["--monitor".into(), "--control".into()], admin),
+                Mode::Exit
+            );
+        }
+        assert_eq!(launch_mode(&["--control".into()], false), Mode::Exit);
+        assert_eq!(launch_mode(&["--control".into()], true), Mode::Control);
+    }
 }

@@ -52,18 +52,12 @@ pub struct Caps {
     pub fast_boot: Option<bool>,
     pub usb_charging: Option<u8>,
     pub max_hz: u32,
-    pub startup: Option<bool>,
-    /// True when a Kelvin logon task exists but points to a different exe path.
-    pub startup_other_path: bool,
-    /// True when this exe is running from Downloads or Temp.
-    pub in_transient_dir: bool,
-    /// Path installed into `%LOCALAPPDATA%\Programs\Kelvin\Kelvin.exe` this session.
-    pub startup_installed_path: Option<String>,
     pub error: Option<String>,
     /// Other programs that also drive the fans and lighting: (pid, exe path).
     pub rivals: Vec<(u32, String)>,
     /// Progress or result of the fan test.
     pub fan_test: Option<String>,
+    pub dim_error: Option<String>,
     pub overdrive: Option<bool>,
     /// GPU mode now (1 Optimus, 2 NVIDIA only, 3 automatic) and the one set for the next start.
     pub gpu_mode: Option<u8>,
@@ -104,16 +98,13 @@ pub enum Cmd {
     CyclePower,
     /// Custom duty 20% then 100%: do the fans follow duty writes?
     FanTest,
+    CancelFanTest,
     /// GPU mode for the next start.
     SetGpuMode(u8),
     /// Move an app (full path) to the integrated GPU.
     PreferIntegrated(String),
     /// End the programs in `Caps::rivals`.
     CloseRivals,
-    /// Explicitly point the logon task to this exe (user-initiated only).
-    UpdateStartupPath,
-    /// Copy exe to `%LOCALAPPDATA%\Programs\Kelvin\Kelvin.exe` and enable logon task for it.
-    InstallAndEnableStartup,
     /// Restore fans and save; the sender is answered when done.
     Shutdown(Sender<()>),
 }
@@ -235,6 +226,7 @@ fn merge_settings_diff(dst: &mut Settings, before: &Settings, after: &Settings) 
         saved_colors,
         night,
         refresh_max,
+        dim,
         battery_limit,
         usb_charging,
         fast_boot,
@@ -254,8 +246,6 @@ fn merge_settings_diff(dst: &mut Settings, before: &Settings, after: &Settings) 
         battery_60hz,
         overdrive,
         gpu_undervolt_sync,
-        start_with_windows,
-        startup_prompt_dismissed,
         hotkeys,
         games_enabled,
         games,

@@ -14,6 +14,10 @@ use crate::settings::{Effect, FanKind, GameProfile, KeyAction, KeyTrigger, Setti
 use crate::state::{self, CaptureTarget, Cmd, HISTORY_LEN, Sample};
 use crate::sys;
 
+#[path = "fan_test.rs"]
+mod fan_test;
+use fan_test::{FanTest, TestStep};
+
 const TELEMETRY_VISIBLE: Duration = Duration::from_secs(2);
 const TELEMETRY_STEERED: Duration = Duration::from_secs(3);
 const TELEMETRY_IDLE: Duration = Duration::from_secs(6);
@@ -24,6 +28,22 @@ const MAX_SLEEP: Duration = Duration::from_secs(6);
 const MIN_SLEEP: Duration = Duration::from_millis(10);
 const LIGHT_MIN_INTERVAL: Duration = Duration::from_millis(33);
 const FAN_DUTY_MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+/// A zero marks an unavailable sensor. Never mix it into a temperature average.
+fn sensor_average(readings: impl Iterator<Item = u32>) -> u32 {
+    let (sum, count, last) = readings.fold((0, 0, 0), |(sum, count, _), value| {
+        (sum + value, count + u32::from(value != 0), value)
+    });
+    if last == 0 { 0 } else { (sum + count / 2) / count }
+}
+
+#[test]
+fn missing_sensor_is_neither_zero_degrees_nor_a_stale_temperature() {
+    assert_eq!(sensor_average([80, 90, 0].into_iter()), 0);
+    assert_eq!(sensor_average([80, 0, 91].into_iter()), 86);
+    assert_eq!(sensor_average([0, 0].into_iter()), 0);
+    assert_eq!(sensor_average([0, 70].into_iter()), 70);
+}
 
 /// What was last sent to the hardware; None means "unknown, send".
 #[derive(Default)]
@@ -86,7 +106,6 @@ struct Core {
     light_key: Option<LightKey>,
     save_due: Option<Instant>,
     fans_save_at: Instant,
-    sensor_fail: u32,
     fan_test: Option<FanTest>,
     light_fails: [u32; 4],
     dead_lights: [bool; 4],
@@ -110,13 +129,6 @@ struct Core {
     last_tray_sig: (u32, u32, u8, String, bool),
 }
 
-/// Custom duty 20% then 100%, 12 s each, to see whether the fans follow duty writes at all.
-struct FanTest {
-    phase: u8,
-    ticks: u32,
-    low: [u32; 2],
-}
-
 pub fn run(rx: Receiver<Cmd>) {
     crate::wmi::init_com();
     let mut c = Core::new();
@@ -135,7 +147,12 @@ pub fn run(rx: Receiver<Cmd>) {
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Disconnected) => {
+                if c.fan_test.is_some() {
+                    c.acer.set_fan_behavior(FanHw::Auto);
+                }
+                return;
+            }
         }
         c.tick();
     }
@@ -175,7 +192,6 @@ impl Core {
             light_key: None,
             save_due: None,
             fans_save_at: now,
-            sensor_fail: 0,
             fan_test: None,
             light_fails: [0; 4],
             dead_lights: [false; 4],
@@ -301,16 +317,6 @@ impl Core {
         {
             state::log(format!("Firmware profile at start: {}", power::name(p)));
         }
-        let _ = std::thread::Builder::new()
-            .name("startup-check".into())
-            .spawn(move || {
-                let (exists, ours) = sys::startup_state();
-                let mut sh = state::shared();
-                sh.caps.startup = Some(ours);
-                sh.caps.startup_other_path = exists && !ours;
-                drop(sh);
-                state::repaint();
-            });
         let rivals = sys::rivals();
         self.last_rivals = Some(Instant::now());
         let mut sh = state::shared();
@@ -326,8 +332,6 @@ impl Core {
         sh.caps.afterburner = crate::gpu::afterburner_path().is_some();
         let max_hz = sys::max_hz();
         sh.caps.max_hz = max_hz;
-        sh.caps.startup = None;
-        sh.caps.in_transient_dir = sys::running_from_transient_dir();
         // Keep settings.refresh_max as the single source of truth so restarts after temporary
         // 60 Hz overrides restore the user's preferred refresh rate.
         let at_max = sys::current_hz() >= max_hz;
@@ -375,6 +379,12 @@ impl Core {
 
     fn on_resume(&mut self) {
         state::log("Resumed from sleep: reapplying");
+        if self.screen_off {
+            self.end_dark();
+        }
+        if self.fan_test.is_some() {
+            self.end_fan_test("Fan test stopped after sleep.".into());
+        }
         self.acer.reconnect();
         self.ene = Ene::open();
         self.applied = Applied::default();
@@ -395,19 +405,6 @@ impl Core {
                     let sh = state::shared();
                     (sh.settings.clone(), sh.version)
                 };
-                if new.start_with_windows != self.s.start_with_windows {
-                    let want = new.start_with_windows;
-                    let _ = std::thread::Builder::new()
-                        .name("startup-sync".into())
-                        .spawn(move || {
-                            let (exists, ours) = sync_startup(want);
-                            let mut sh = state::shared();
-                            sh.caps.startup = Some(ours);
-                            sh.caps.startup_other_path = exists && !ours;
-                            drop(sh);
-                            state::repaint();
-                        });
-                }
                 crate::keys::sync_custom_keys(&new);
                 self.s = new;
                 self.s_version = ver;
@@ -428,14 +425,23 @@ impl Core {
             Cmd::ScreenOff { from_hotkey } => {
                 // Already dark: a second request must not save brightness 0 as the one to restore.
                 if !self.screen_off {
+                    // Require the power request and working wake controls before changing brightness.
+                    if let Err(reason) = crate::dark::start(from_hotkey, self.s.dim, || {
+                        state::send(Cmd::ScreenWake);
+                    }) {
+                        state::shared().caps.dim_error = Some(reason.into());
+                        state::log(reason);
+                        state::repaint();
+                        return false;
+                    }
+                    state::shared().caps.dim_error = None;
                     if let Some(b) = self.acer.get_brightness().filter(|&b| b > 0) {
                         crate::dark::save_brightness(b);
                         self.acer.set_brightness(0);
                     }
                     self.screen_off = true;
                     state::shared().tele.screen_off = true;
-                    crate::dark::start(from_hotkey, || state::send(Cmd::ScreenWake));
-                    crate::diag::log("Screen dark");
+                    crate::diag::log("Screen dark. Windows accepted system and display requests.");
                 }
             }
             Cmd::ScreenWake => {
@@ -486,12 +492,17 @@ impl Core {
             }
             Cmd::FanTest => {
                 if self.fan_test.is_none() {
-                    self.fan_test = Some(FanTest {
-                        phase: 0,
-                        ticks: 0,
-                        low: [0; 2],
-                    });
-                    state::shared().caps.fan_test = Some("Testing: 20%…".into());
+                    self.fan_test = Some(FanTest::Pending);
+                    self.last_tele = None;
+                    self.fan_duty_deferred = false;
+                    state::shared().caps.fan_test = Some("Testing: checking temperatures…".into());
+                    state::repaint();
+                }
+            }
+            Cmd::CancelFanTest => {
+                if self.fan_test.is_some() {
+                    self.end_fan_test("Fan test cancelled.".into());
+                    self.last_tele = None;
                 }
             }
             Cmd::CloseRivals => {
@@ -509,61 +520,6 @@ impl Core {
                 self.fans.reset_duty();
                 state::shared().caps.rivals = sys::rivals();
             }
-            Cmd::UpdateStartupPath => {
-                let _ = std::thread::Builder::new()
-                    .name("startup-sync".into())
-                    .spawn(move || {
-                        let (exists, ours) = sync_startup(true);
-                        let mut sh = state::shared();
-                        sh.caps.startup = Some(ours);
-                        sh.caps.startup_other_path = exists && !ours;
-                        sh.caps.startup_installed_path = None;
-                        drop(sh);
-                        state::repaint();
-                    });
-            }
-            Cmd::InstallAndEnableStartup => {
-                // Set `start_with_windows` here first so SettingsChanged does not race and point
-                // the logon task to the Downloads/Temp path.
-                self.s.start_with_windows = true;
-                self.s.startup_prompt_dismissed = true;
-                state::update(|s| {
-                    s.start_with_windows = true;
-                    s.startup_prompt_dismissed = true;
-                });
-                self.s_version = state::shared().version;
-                let _ = std::thread::Builder::new()
-                    .name("startup-install".into())
-                    .spawn(move || match sys::install_to_programs() {
-                        Ok(dest) => {
-                            let dest_str = dest.to_string_lossy().into_owned();
-                            let ok = sys::set_startup_for(true, Some(&dest_str));
-                            let (exists, ours) = sys::startup_state_for(&dest_str);
-                            let msg = if ok && ours {
-                                format!("Start with Windows: installed to {dest_str}")
-                            } else {
-                                format!("Installed to {dest_str}, but could not create logon task")
-                            };
-                            state::log(msg.clone());
-                            crate::diag::log(msg);
-                            let mut sh = state::shared();
-                            sh.caps.startup = Some(ours);
-                            sh.caps.startup_other_path = exists && !ours;
-                            sh.caps.startup_installed_path = ours.then_some(dest_str);
-                            drop(sh);
-                            state::repaint();
-                        }
-                        Err(e) => {
-                            let msg = format!("Could not install Kelvin for startup: {e}");
-                            state::log(msg.clone());
-                            crate::diag::log(msg);
-                            let mut sh = state::shared();
-                            sh.caps.startup = Some(false);
-                            drop(sh);
-                            state::repaint();
-                        }
-                    });
-            }
             Cmd::Shutdown(ack) => {
                 self.shutdown();
                 let _ = ack.send(());
@@ -574,9 +530,13 @@ impl Core {
     }
 
     fn shutdown(&mut self) {
-        // Auto+ and the curve are steered by this app; left in custom mode the fans would hold one speed.
+        // A diagnostic temporarily owns both fans, even when the selected mode is Auto.
         let eff = self.effective();
-        if matches!(eff.fan, FanKind::AutoPlus | FanKind::Curve) || self.fans.guard {
+        if self.fan_test.is_some()
+            || self.applied.fan_hw.is_none()
+            || matches!(eff.fan, FanKind::AutoPlus | FanKind::Curve)
+            || self.fans.guard
+        {
             self.acer.set_fan_behavior(FanHw::Auto);
         }
         if self.screen_off {
@@ -814,14 +774,12 @@ impl Core {
 
         self.temps = [self.acer.cpu_temp(), self.acer.gpu_temp()];
         self.rpm = [self.acer.cpu_fan_rpm(), self.acer.gpu_fan_rpm()];
-        let hot = self.temps[0].max(self.temps[1]);
         let eff = self.effective();
-        self.smoothed = self.fans.observe(
-            hot,
+        self.smoothed = self.fans.observe_sensors(
+            self.temps,
             matches!(eff.fan, FanKind::Fixed | FanKind::Curve),
             dt_secs,
         );
-        self.sensor_fail = if hot == 0 { self.sensor_fail + 1 } else { 0 };
 
         let visible = state::shared().window_visible;
         let rivals = if visible && self.last_rivals.is_none_or(|t| t.elapsed() >= RIVALS_EVERY) {
@@ -849,13 +807,8 @@ impl Core {
         {
             self.recent_temps.pop_front();
         }
-        let n = self.recent_temps.len().max(1) as u32;
-        let (c, g) = self
-            .recent_temps
-            .iter()
-            .fold((0u32, 0u32), |(c, g), &(_, tc, tg)| (c + tc, g + tg));
-        let avg_cpu = (c + n / 2) / n;
-        let avg_gpu = (g + n / 2) / n;
+        let avg_cpu = sensor_average(self.recent_temps.iter().map(|&(_, cpu, _)| cpu));
+        let avg_gpu = sensor_average(self.recent_temps.iter().map(|&(_, _, gpu)| gpu));
 
         let mut sh = state::shared();
         if let Some(r) = rivals {
@@ -884,22 +837,22 @@ impl Core {
         t.turbo_off = !self.turbo_allowed(eff.power);
         t.power_tune = desired_tune.map(|p| p.summary(on_ac)).unwrap_or_default();
         t.notes.clear();
-        if eff.fan == FanKind::AutoPlus && self.fans.ignored {
-            t.notes
-                .push("The fans ignore set speeds here: Auto+ runs as Auto".into());
-        }
         if self.fans.guard {
-            t.notes.push("Over 95 °C: fans at Max until 85 °C".into());
+            t.fan_text = "Max (heat guard)".into();
+            t.notes.push("Heat guard active. Fans stay at Max until 85 °C.".into());
+        } else if self.temps[0] == 0 && eff.fan.is_steered() {
+            t.fan_text = "Auto (CPU sensor unavailable)".into();
+            t.notes.push("CPU temperature unavailable. Firmware takes over the fans.".into());
+        } else if eff.fan == FanKind::AutoPlus && self.fans.ignored {
+            t.notes.push("The fans ignore set speeds here. Auto+ runs as Auto.".into());
+        } else if eff.fan == FanKind::AutoPlus && !self.fans.knows(eff.power, self.smoothed) {
+            t.notes.push("Auto+ is learning this temperature. The fans run Auto for now.".into());
         }
         if let Some(g) = &self.game {
             t.notes.push(format!("Game Sync: {}", g.exe));
         }
         if self.s.night.active_at(sys::local_minute()) {
             t.notes.push("Night schedule".into());
-        }
-        if eff.fan == FanKind::AutoPlus && !self.fans.knows(eff.power, self.smoothed) {
-            t.notes
-                .push("Auto+ is learning this temperature: the fans run Auto for now".into());
         }
         let tray_sig = (
             t.cpu_temp,
@@ -936,26 +889,15 @@ impl Core {
             self.last_fan = Some(eff.fan);
         }
 
-        if self.fan_test_step() {
+        // Settings changes also call apply_slow, with no new temperature or RPM sample.
+        if self.fan_test_step(self.last_tele.filter(|_| dt_secs > 0.0)) {
             return;
         }
 
         // Fans. A failed sensor in a steered mode hands the fans back to the EC, and so does Auto+ when the
         // fans turned out not to follow duty writes.
-        let sensor_lost = eff.fan.is_steered() && self.sensor_fail >= 3;
-        let not_obeyed = eff.fan == FanKind::AutoPlus && self.fans.ignored;
         let learning = eff.fan == FanKind::AutoPlus && !self.fans.knows(eff.power, self.smoothed);
-        let hw = if self.fans.guard {
-            FanHw::Max
-        } else if sensor_lost || not_obeyed || learning {
-            FanHw::Auto
-        } else {
-            match eff.fan {
-                FanKind::Auto => FanHw::Auto,
-                FanKind::Max => FanHw::Max,
-                _ => FanHw::Custom,
-            }
-        };
+        let hw = self.fans.target(eff.fan, self.temps[0], learning);
         if self.applied.fan_hw != Some(hw) && self.acer.set_fan_behavior(hw) {
             crate::diag::log(format!(
                 "Fans: {:?} for {}{}",
@@ -969,7 +911,8 @@ impl Core {
             self.applied.fan_hw = Some(hw);
             self.applied.duty = None;
         }
-        if hw == FanHw::Auto && (eff.fan == FanKind::Auto || learning) && dt_secs > 0.0 {
+        if hw == FanHw::Auto && self.applied.fan_hw == Some(hw)
+            && self.temps[0] != 0 && (eff.fan == FanKind::Auto || learning) && dt_secs > 0.0 {
             self.fans.learn(
                 eff.power,
                 self.temps[0].max(self.temps[1]),
@@ -977,7 +920,7 @@ impl Core {
                 dt_secs,
             );
         }
-        if hw == FanHw::Custom {
+        if hw == FanHw::Custom && self.applied.fan_hw == Some(hw) {
             let t = self.smoothed;
             let fallback = [
                 curve_at(&self.s.curve_cpu, t),
@@ -1028,9 +971,11 @@ impl Core {
             } else {
                 self.fan_duty_deferred = false;
             }
+        } else {
+            self.fan_duty_deferred = false;
         }
 
-        if self.applied.refresh_max != Some(eff.refresh_max)
+        if !self.screen_off && self.applied.refresh_max != Some(eff.refresh_max)
             && self.refresh_retry_at.is_none_or(|t| Instant::now() >= t)
         {
             let hz = if eff.refresh_max { sys::max_hz() } else { 60 };
@@ -1149,7 +1094,10 @@ impl Core {
         }
         self.key_resend_until = Some(Instant::now() + Duration::from_secs(3));
         self.screen_off = false;
+        self.apply_now = true;
+        self.refresh_retry_at = None;
         state::shared().tele.screen_off = false;
+        crate::diag::log("Screen restored. Released idle sleep requests.");
         state::repaint();
     }
 
@@ -1207,34 +1155,26 @@ impl Core {
     }
 
     /// One step of the fan test. Returns true while the test owns the fans.
-    fn fan_test_step(&mut self) -> bool {
+    fn fan_test_step(&mut self, sampled_at: Option<Instant>) -> bool {
         let Some(t) = self.fan_test.as_mut() else {
             return false;
         };
-        t.ticks += 1;
         let rpm = self.rpm;
-        match t.phase {
-            0 => {
-                self.acer.set_fan_behavior(FanHw::Custom);
-                self.acer.set_fan_speed(20, 20);
-                t.phase = 1;
-                t.ticks = 0;
+        let step = t.step(sampled_at, self.temps, rpm, self.fans.guard, |duty| {
+            (duty != 20 || self.acer.set_fan_behavior(FanHw::Custom))
+                && self.acer.set_fan_speed(duty, duty)
+        });
+        match step {
+            TestStep::Wait => return true,
+            TestStep::Running(text) => {
+                state::shared().caps.fan_test = Some(text);
+                state::repaint();
+                return true;
             }
-            1 if t.ticks >= 6 => {
-                t.low = rpm;
-                self.acer.set_fan_speed(100, 100);
-                t.phase = 2;
-                t.ticks = 0;
-                state::shared().caps.fan_test = Some(format!(
-                    "Testing: at 20% {} / {} rpm, now 100%…",
-                    rpm[0], rpm[1]
-                ));
-            }
-            2 if t.ticks >= 6 => {
-                let low = t.low;
-                let follows =
-                    (0..2).all(|f| rpm[f] > low[f] + 800 && rpm[f] as f32 > low[f] as f32 * 1.3);
-                let text = format!(
+            TestStep::Stopped(reason) => self.end_fan_test(format!("Fan test stopped: {reason}.")),
+            TestStep::Complete { low, follows } => {
+                self.fans.ignored = !follows;
+                self.end_fan_test(format!(
                     "CPU {} → {} rpm, GPU {} → {} rpm: {}",
                     low[0],
                     rpm[0],
@@ -1245,19 +1185,21 @@ impl Core {
                     } else {
                         "the fans ignore set speeds here. Auto+ falls back to Auto; Max still works."
                     }
-                );
-                crate::diag::log(format!("Fan test: {text}"));
-                state::shared().caps.fan_test = Some(text);
-                self.fans.ignored = !follows;
-                self.fans.reset_duty();
-                self.fan_test = None;
-                self.applied.fan_hw = None;
-                self.applied.duty = None;
-                return false;
+                ));
             }
-            _ => {}
         }
-        true
+        // Allow the guard or selected mode to take over in this very tick.
+        false
+    }
+
+    fn end_fan_test(&mut self, text: String) {
+        self.fan_test = None;
+        self.applied.fan_hw = None;
+        self.applied.duty = None;
+        self.fans.reset_duty();
+        crate::diag::log(format!("Fan test: {text}"));
+        state::shared().caps.fan_test = Some(text);
+        state::repaint();
     }
 
     fn apply_lighting(&mut self) {
@@ -1365,24 +1307,4 @@ impl Core {
             self.light_key = Some(key);
         }
     }
-}
-
-/// Updates the logon task on explicit user action (toggle or "Point to this exe").
-/// Returns `(exists, points_to_this_exe)`.
-fn sync_startup(want: bool) -> (bool, bool) {
-    let (exists, ours) = sys::startup_state();
-    if want && !ours {
-        if sys::set_startup(true) {
-            state::log("Start with Windows: logon task set to this exe");
-            return sys::startup_state();
-        }
-        state::log("Could not create the logon task");
-        return sys::startup_state();
-    } else if !want && exists {
-        if sys::set_startup(false) {
-            return (false, false);
-        }
-        return sys::startup_state();
-    }
-    (exists, ours)
 }

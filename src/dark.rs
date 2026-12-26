@@ -1,7 +1,8 @@
 //! "Screen off" without a display power-off or global OS hacks. On Modern Standby laptops,
 //! `SC_MONITORPOWER` puts the whole machine to sleep within a second and stops games rendering.
 //!
-//! Primary path: Windows Magnification API (`MagSetFullscreenColorEffect` + `MagShowSystemCursor`),
+//! With automation enabled, use click-through covers so desktop tools can still interact with apps.
+//! Otherwise prefer the Windows Magnification API (`MagSetFullscreenColorEffect` + `MagShowSystemCursor`),
 //! which dims the entire desktop smoothly (including taskbar and cursor) and automatically reverts
 //! at the OS level if the process is terminated.
 //! Automatic fallback (when Magnification is refused, e.g. HDR / driver quirk): one topmost layered
@@ -23,30 +24,45 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFO,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows::Win32::System::Power::{
-    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
-};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_D, VK_LBUTTON, VK_MENU, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PeekMessageW,
-    PM_REMOVE, PostThreadMessageW, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
-    WM_DISPLAYCHANGE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, LWA_ALPHA, MSG,
+    MSLLHOOKSTRUCT, PM_REMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetLayeredWindowAttributes,
+    SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
+    WM_DISPLAYCHANGE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, s, w};
 
 use crate::settings::data_dir;
 
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct Options {
+    pub lower_refresh: bool,
+    pub allow_automation: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            lower_refresh: true,
+            allow_automation: true,
+        }
+    }
+}
+
 const WM_APP_WAKE: u32 = WM_APP + 10;
 const WM_APP_STOP: u32 = WM_APP + 11;
+const WM_APP_DISPLAYS: u32 = WM_APP + 12;
 const MOUSE_DEADZONE_SQ: i64 = 35 * 35;
 
 #[repr(C)]
@@ -112,6 +128,7 @@ struct DarkSession {
     thread_id: u32,
     cancel: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    _refresh: Option<crate::sys::TemporaryRefresh>,
 }
 
 static SESSION: Mutex<Option<DarkSession>> = Mutex::new(None);
@@ -120,6 +137,7 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 // Per-session hook state (only one dark thread runs at a time, guarded by SESSION).
 struct HookState {
     thread_id: u32,
+    allow_automation: bool,
     mouse_origin: Option<POINT>,
     swallow_up: u8, // bitmask: 1=L, 2=R, 4=M, 8=X
     woken: bool,
@@ -131,31 +149,48 @@ pub fn is_active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
 
-pub fn start(from_hotkey: bool, on_wake: impl FnOnce() + Send + 'static) {
+pub fn start(
+    from_hotkey: bool,
+    options: Options,
+    on_wake: impl FnOnce() + Send + 'static,
+) -> Result<(), &'static str> {
     let mut guard = SESSION.lock().unwrap_or_else(|p| p.into_inner());
     if guard.is_some() {
-        return;
+        return Err("A screen dimming session is already running.");
     }
+    let awake = crate::awake::Awake::acquire()
+        .map_err(|_| "Windows could not keep the PC awake. The screen was left on.")?;
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_t = cancel.clone();
     let (ready_tx, ready_rx) = mpsc::sync_channel::<u32>(1);
     let Ok(handle) = std::thread::Builder::new()
         .name("dark-session".into())
-        .spawn(move || session_main(from_hotkey, cancel_t, ready_tx, on_wake))
+        .spawn(move || {
+            let _awake = awake;
+            session_main(from_hotkey, options, cancel_t, ready_tx, on_wake);
+        })
     else {
-        return;
+        return Err("Could not start the screen dimmer.");
     };
     let thread_id = ready_rx.recv().unwrap_or(0);
     if thread_id == 0 {
+        drop(guard);
         let _ = handle.join();
-        return;
+        return Err("Dimming unavailable. Check for another active Kelvin session.");
     }
     ACTIVE.store(true, Ordering::Release);
+    // The input thread must keep pumping messages during a potentially slow driver mode change.
+    let refresh = options
+        .lower_refresh
+        .then(crate::sys::lower_refresh_temporarily)
+        .flatten();
     *guard = Some(DarkSession {
         thread_id,
         cancel,
         handle: Some(handle),
+        _refresh: refresh,
     });
+    Ok(())
 }
 
 pub fn stop() {
@@ -181,25 +216,6 @@ pub fn stop() {
     ACTIVE.store(false, Ordering::Release);
 }
 
-struct AwakeGuard;
-impl AwakeGuard {
-    fn acquire() -> Self {
-        unsafe {
-            let _ = SetThreadExecutionState(
-                ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED,
-            );
-        }
-        Self
-    }
-}
-impl Drop for AwakeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = SetThreadExecutionState(ES_CONTINUOUS);
-        }
-    }
-}
-
 struct HooksGuard {
     kbd: HHOOK,
     mouse: HHOOK,
@@ -220,12 +236,16 @@ impl Drop for HooksGuard {
 
 struct FallbackOverlays {
     hwnds: Vec<HWND>,
+    allow_automation: bool,
 }
 
 impl FallbackOverlays {
-    unsafe fn create() -> Self {
+    unsafe fn create(allow_automation: bool) -> Self {
         unsafe {
-            let mut this = Self { hwnds: Vec::new() };
+            let mut this = Self {
+                hwnds: Vec::new(),
+                allow_automation,
+            };
             this.rebuild(0);
             this
         }
@@ -252,9 +272,14 @@ impl FallbackOverlays {
                 };
                 RegisterClassW(&wc);
             });
-            for r in monitor_rects() {
+            let mut style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            if self.allow_automation {
+                style |= WS_EX_TRANSPARENT;
+            }
+            let monitors = monitor_rects();
+            for r in &monitors {
                 if let Ok(hwnd) = CreateWindowExW(
-                    WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    style,
                     class,
                     w!("Kelvin dark"),
                     WS_POPUP,
@@ -267,7 +292,14 @@ impl FallbackOverlays {
                     Some(module.into()),
                     None,
                 ) {
-                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                    // A desktop agent should see the underlying desktop instead of the black cover.
+                    if SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA).is_err()
+                        || (self.allow_automation
+                            && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_err())
+                    {
+                        let _ = DestroyWindow(hwnd);
+                        break;
+                    }
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     let _ = SetWindowPos(
                         hwnd,
@@ -279,6 +311,11 @@ impl FallbackOverlays {
                         SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
                     );
                     self.hwnds.push(hwnd);
+                }
+            }
+            if self.hwnds.len() != monitors.len() {
+                for hwnd in self.hwnds.drain(..) {
+                    let _ = DestroyWindow(hwnd);
                 }
             }
         }
@@ -311,6 +348,11 @@ unsafe extern "system" fn fallback_wndproc(
 ) -> LRESULT {
     unsafe {
         match msg {
+            WM_DISPLAYCHANGE => {
+                let _ =
+                    PostThreadMessageW(GetCurrentThreadId(), WM_APP_DISPLAYS, WPARAM(0), LPARAM(0));
+                LRESULT(0)
+            }
             WM_SETCURSOR => {
                 SetCursor(None);
                 LRESULT(1)
@@ -354,25 +396,55 @@ unsafe fn monitor_rects() -> Vec<RECT> {
 
 fn session_main(
     from_hotkey: bool,
+    options: Options,
     cancel: Arc<AtomicBool>,
     ready_tx: mpsc::SyncSender<u32>,
     on_wake: impl FnOnce() + Send + 'static,
 ) {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    // Both the monitor and the hardware controller can start a session. Only one may own the display.
+    let _exclusive = unsafe {
+        let Ok(raw) = CreateMutexW(None, false, w!("Local\\KelvinScreenDim")) else {
+            return;
+        };
+        let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        let handle = OwnedHandle::from_raw_handle(raw.0);
+        if exists {
+            return;
+        }
+        handle
+    };
     let tid = unsafe { GetCurrentThreadId() };
     // Ensure a thread message queue exists before publishing `tid`.
     unsafe {
         let mut msg = MSG::default();
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE);
     }
-    let _ = ready_tx.send(tid);
-    let _awake = AwakeGuard::acquire();
+    let module = unsafe { GetModuleHandleW(None).ok().map(|m| m.into()) };
+    let hooks = unsafe {
+        HooksGuard {
+            kbd: SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_hook), module, 0).unwrap_or_default(),
+            mouse: SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0).unwrap_or_default(),
+        }
+    };
+    // Do not darken the desktop without a reliable way back.
+    if hooks.kbd.is_invalid() || hooks.mouse.is_invalid() {
+        return;
+    }
 
     enum Visual {
         Mag(MagApi),
         Fallback(FallbackOverlays),
     }
 
-    let mag = unsafe { MagApi::load() }.filter(|api| unsafe {
+    let mag = if options.allow_automation {
+        None
+    } else {
+        unsafe { MagApi::load() }
+    };
+    let mag = mag.filter(|api| unsafe {
         if !(api.init)().as_bool() {
             return false;
         }
@@ -391,8 +463,15 @@ fn session_main(
             }
             Visual::Mag(api)
         }
-        None => Visual::Fallback(unsafe { FallbackOverlays::create() }),
+        None => {
+            let overlays = unsafe { FallbackOverlays::create(options.allow_automation) };
+            if overlays.hwnds.is_empty() {
+                return;
+            }
+            Visual::Fallback(overlays)
+        }
     };
+    let _ = ready_tx.send(tid);
 
     // Smooth fade to black (~240 ms) while pumping messages and checking cancel.
     const FADE_STEPS: usize = 16;
@@ -424,22 +503,13 @@ fn session_main(
     if !cancel.load(Ordering::Acquire) {
         *HOOK_STATE.lock().unwrap_or_else(|p| p.into_inner()) = Some(HookState {
             thread_id: tid,
+            allow_automation: options.allow_automation,
             mouse_origin: None,
             swallow_up: 0,
             woken: false,
         });
-        let module = unsafe { GetModuleHandleW(None).ok().map(|m| m.into()) };
-        let kbd = unsafe {
-            SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_hook), module, 0).unwrap_or_default()
-        };
-        let mouse = unsafe {
-            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0).unwrap_or_default()
-        };
-        let _hooks = HooksGuard { kbd, mouse };
-
         let mut msg = MSG::default();
-        while !cancel.load(Ordering::Acquire)
-            && unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool()
+        while !cancel.load(Ordering::Acquire) && unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0
         {
             match msg.message {
                 WM_APP_WAKE => {
@@ -447,9 +517,12 @@ fn session_main(
                     break;
                 }
                 WM_APP_STOP => break,
-                WM_DISPLAYCHANGE => {
+                WM_APP_DISPLAYS => {
                     if let Visual::Fallback(ov) = &mut visual {
                         unsafe { ov.rebuild(254) };
+                        if ov.hwnds.is_empty() {
+                            break;
+                        }
                     }
                 }
                 _ => unsafe {
@@ -460,6 +533,7 @@ fn session_main(
         }
     }
 
+    drop(hooks);
     // Visual restore: quick smooth fade on user wake, instant on external stop.
     match visual {
         Visual::Mag(api) => unsafe {
@@ -481,16 +555,21 @@ fn session_main(
         }
     }
 
-    ACTIVE.store(false, Ordering::Release);
-    if woken_by_user {
+    if !cancel.load(Ordering::Acquire) {
         // Clear our session entry before firing on_wake so end_dark doesn't try to join self.
-        {
+        let ended = {
             let mut guard = SESSION.lock().unwrap_or_else(|p| p.into_inner());
             if guard.as_ref().is_some_and(|s| s.thread_id == tid) {
-                *guard = None;
+                guard.take()
+            } else {
+                None
             }
+        };
+        if ended.is_some() {
+            drop(ended);
+            ACTIVE.store(false, Ordering::Release);
+            on_wake();
         }
-        on_wake();
     }
 }
 
@@ -539,6 +618,18 @@ fn is_media_vk(vk: u32) -> bool {
     matches!(vk, 0xAD..=0xB3)
 }
 
+fn passes_through(allow_automation: bool, injected: bool) -> bool {
+    allow_automation && injected
+}
+
+#[test]
+fn automation_never_suppresses_physical_wake() {
+    assert!(passes_through(true, true));
+    assert!(!passes_through(false, true));
+    assert!(!passes_through(true, false));
+    assert!(!passes_through(false, false));
+}
+
 unsafe extern "system" fn kbd_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if code >= 0 && lp.0 != 0 {
@@ -547,6 +638,10 @@ unsafe extern "system" fn kbd_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
             if !is_media_vk(kb.vkCode) && matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
                 let mut guard = HOOK_STATE.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(st) = guard.as_mut() {
+                    if passes_through(st.allow_automation, kb.flags.contains(LLKHF_INJECTED)) {
+                        drop(guard);
+                        return CallNextHookEx(None, code, wp, lp);
+                    }
                     if !st.woken {
                         st.woken = true;
                         let _ = PostThreadMessageW(st.thread_id, WM_APP_WAKE, WPARAM(0), LPARAM(0));
@@ -566,6 +661,10 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
             let msg = wp.0 as u32;
             let mut guard = HOOK_STATE.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(st) = guard.as_mut() {
+                if passes_through(st.allow_automation, ms.flags & LLMHF_INJECTED != 0) {
+                    drop(guard);
+                    return CallNextHookEx(None, code, wp, lp);
+                }
                 let wake_now = |st: &mut HookState| {
                     if !st.woken {
                         st.woken = true;
@@ -681,7 +780,10 @@ pub fn recover_legacy_state() {
 
 /// The brightness to come back to, kept on disk while dark so a crash or kill is undone on next start.
 pub fn save_brightness(v: u8) {
-    let _ = crate::settings::atomic_write(&data_dir().join("brightness_before_dark.txt"), v.to_string());
+    let _ = crate::settings::atomic_write(
+        &data_dir().join("brightness_before_dark.txt"),
+        v.to_string(),
+    );
 }
 
 pub fn take_saved_brightness() -> Option<u8> {

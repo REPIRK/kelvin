@@ -2,9 +2,7 @@
 //! hidden eframe window runs no frames to act on viewport commands.
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
-};
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
     MonitorFromPoint, MonitorFromWindow,
@@ -29,26 +27,17 @@ pub const MSG_WINDOW_CLASS: PCWSTR = w!("KelvinMessageWindow");
 pub const WM_APP_SHOW: u32 = WM_APP + 2;
 
 /// Our main window in the current process.
-fn find_own() -> Option<HWND> {
+fn find_own(title: PCWSTR) -> Option<HWND> {
     let me = unsafe { GetCurrentProcessId() };
     let mut after = None;
     loop {
-        let h = unsafe { FindWindowExW(None, after, PCWSTR::null(), w!("Kelvin")) }.ok()?;
+        let h = unsafe { FindWindowExW(None, after, PCWSTR::null(), title) }.ok()?;
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
         if pid == me {
             return Some(h);
         }
         after = Some(h);
-    }
-}
-
-/// Cloaks/uncloaks our window via DWM so `-hidden` startup never flashes on screen.
-pub fn cloak(on: bool) {
-    let Some(h) = find_own() else { return };
-    let val: i32 = i32::from(on);
-    unsafe {
-        let _ = DwmSetWindowAttribute(h, DWMWA_CLOAK, &val as *const _ as _, 4);
     }
 }
 
@@ -84,8 +73,7 @@ fn ensure_on_screen(h: HWND) {
 }
 
 pub fn show() {
-    if let Some(h) = find_own() {
-        cloak(false);
+    if let Some(h) = find_own(w!("Kelvin")) {
         ensure_on_screen(h);
         unsafe {
             let _ = ShowWindow(
@@ -132,7 +120,7 @@ pub fn show() {
 
 pub fn hide() {
     state::cancel_key_capture();
-    if let Some(h) = find_own() {
+    if let Some(h) = find_own(w!("Kelvin")) {
         unsafe {
             let _ = ShowWindow(h, SW_HIDE);
         }
@@ -141,7 +129,7 @@ pub fn hide() {
 }
 
 pub fn toggle() {
-    let visible = find_own()
+    let visible = find_own(w!("Kelvin"))
         .is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() });
     if visible { hide() } else { show() }
 }
@@ -157,7 +145,11 @@ pub fn show_other_instance() {
 
 /// The exe's own icon instead of eframe's, and a dark title bar.
 pub fn dress() {
-    let Some(h) = find_own() else { return };
+    dress_window(w!("Kelvin"));
+}
+
+pub fn dress_window(title: PCWSTR) {
+    let Some(h) = find_own(title) else { return };
     unsafe {
         let dark: i32 = 1;
         let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);

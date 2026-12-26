@@ -25,6 +25,8 @@ use crate::state::{self, Caps, CaptureTarget, Cmd, Sample, Telemetry};
 use crate::sys;
 use crate::window;
 
+pub mod monitor;
+
 /// Semantic colours. Contrast on `WINDOW`: TEXT 14:1, TEXT_DIM 5.3:1, TEXT_FAINT 2.4:1 (disabled only),
 /// CHOSEN plate 14.5:1.
 const WINDOW: Color32 = Color32::from_rgb(20, 20, 23);
@@ -134,7 +136,6 @@ pub struct App {
     candidates: Vec<String>,
     candidate: String,
     open_game: Option<usize>,
-    frames: u8,
     candidates_loaded: bool,
     last_minimized: bool,
 }
@@ -150,26 +151,10 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // eframe shows the window after its first frame whatever the viewport says, so a -hidden start
-        // (the logon task) briefly flashed a window. Cloak it via DWM on frame 1, then hide & uncloak on frame 2.
-        if self.frames < 2 {
-            self.frames += 1;
-            if !state::is_window_visible() {
-                if self.frames == 1 {
-                    window::cloak(true);
-                    ctx.request_repaint();
-                } else {
-                    window::hide();
-                    window::cloak(false);
-                }
-            }
-        }
-        if self.frames >= 2 {
-            let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-            if minimized != self.last_minimized {
-                self.last_minimized = minimized;
-                state::set_window_visible(!minimized);
-            }
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if minimized != self.last_minimized {
+            self.last_minimized = minimized;
+            state::set_window_visible(!minimized);
         }
         if ctx.input(|i| i.viewport().close_requested()) {
             // The close button sends the app to the tray; Exit lives in the tray menu.
@@ -496,42 +481,6 @@ impl App {
             ui.label(RichText::new("Acer firmware interface not found").strong());
             note(ui, caps.error.clone().unwrap_or_default());
         }
-        if !s.startup_prompt_dismissed
-            && !s.start_with_windows
-            && caps.startup == Some(false)
-            && !caps.startup_other_path
-        {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if caps.in_transient_dir {
-                    note(ui, "Start with Windows? (in Downloads)");
-                } else {
-                    note(ui, "Start Kelvin with Windows?");
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Hide").clicked() {
-                        s.startup_prompt_dismissed = true;
-                    }
-                    if caps.in_transient_dir {
-                        if ui
-                            .small_button("Install & enable")
-                            .on_hover_text(
-                                "Copies Kelvin.exe to AppData\\Local\\Programs\\Kelvin and starts it at logon",
-                            )
-                            .clicked()
-                        {
-                            s.startup_prompt_dismissed = true;
-                            state::send(Cmd::InstallAndEnableStartup);
-                        }
-                    } else if ui.small_button("Enable").clicked() {
-                        s.startup_prompt_dismissed = true;
-                        s.start_with_windows = true;
-                    }
-                });
-            });
-            rule(ui);
-        }
-
         // Temperatures: the one large readout. A click shows the last ten minutes.
         ui.add_space(8.0);
         let resp = ui
@@ -710,14 +659,17 @@ impl App {
         rule(ui);
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if ui.button("Turn off the screen").clicked() {
+            if ui.button("Dim & stay awake").clicked() {
                 state::send(Cmd::ScreenOff { from_hotkey: false });
             }
             note(
                 ui,
-                "Music, downloads and games keep running. Any key wakes it.",
+                "Ctrl+Alt+D. Press a physical key to wake the screen.",
             );
         });
+        if let Some(err) = &caps.dim_error {
+            ui.label(err);
+        }
     }
 
     // -----------------------------------------------------------------------------------------------------
@@ -1020,6 +972,9 @@ impl App {
             s.refresh_max = i == 1;
         }
 
+        heading(ui, "While the screen is dimmed");
+        dim_options(ui, &mut s.dim);
+
         heading(ui, "Battery");
         if caps.battery_limit {
             switch(ui, &mut s.battery_limit, "Stop charging at 80%");
@@ -1037,36 +992,7 @@ impl App {
 
         rule(ui);
         heading(ui, "App");
-        switch(ui, &mut s.start_with_windows, "Start with Windows");
-        if let Some(path) = &caps.startup_installed_path {
-            note(ui, format!("Starts from {path}"));
-        } else if s.start_with_windows && caps.startup_other_path {
-            ui.horizontal(|ui| {
-                note(ui, "Logon task points to another copy of Kelvin.");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if caps.in_transient_dir {
-                        if ui.small_button("Install & update").clicked() {
-                            state::send(Cmd::InstallAndEnableStartup);
-                        }
-                    } else if ui.small_button("Point to this exe").clicked() {
-                        state::send(Cmd::UpdateStartupPath);
-                    }
-                });
-            });
-        } else if s.start_with_windows && caps.startup == Some(false) {
-            ui.horizontal(|ui| {
-                note(ui, "Logon task is not set for this exe.");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if caps.in_transient_dir {
-                        if ui.small_button("Install & enable").clicked() {
-                            state::send(Cmd::InstallAndEnableStartup);
-                        }
-                    } else if ui.small_button("Enable now").clicked() {
-                        state::send(Cmd::UpdateStartupPath);
-                    }
-                });
-            });
-        }
+        note(ui, "Manage the read-only monitor in Windows Settings → Apps → Startup.");
         switch(ui, &mut s.hotkeys, "Shortcuts");
         if s.hotkeys {
             note(
@@ -1267,6 +1193,15 @@ impl App {
     }
 }
 
+fn dim_options(ui: &mut Ui, options: &mut crate::dark::Options) {
+    switch(ui, &mut options.lower_refresh, "Use 60 Hz if available");
+    switch(ui, &mut options.allow_automation, "Let desktop automation work");
+    if options.allow_automation {
+        note(ui, "Software clicks and typing can pass through without waking the screen. Dimming does not lock your desktop.");
+    }
+    note(ui, "Keep the lid open and plug in. Explicit sleep and shutdown commands still work.");
+}
+
 fn game_editor(ui: &mut Ui, i: usize, g: &mut GameProfile) {
     egui::Grid::new(("game", i))
         .num_columns(2)
@@ -1340,10 +1275,11 @@ fn fan_test(ui: &mut Ui, caps: &Caps) {
         .as_deref()
         .is_some_and(|t| t.starts_with("Testing"));
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(!running, egui::Button::new("Check fan control").small())
-            .clicked()
-        {
+        if running {
+            if ui.small_button("Stop test").clicked() {
+                state::send(Cmd::CancelFanTest);
+            }
+        } else if ui.small_button("Check fan control").clicked() {
             state::send(Cmd::FanTest);
         }
         if caps.fan_test.is_none() {
