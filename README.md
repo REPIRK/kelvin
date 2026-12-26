@@ -1,123 +1,162 @@
 # Kelvin
 
-Fans, power modes and keyboard lighting for Acer Predator laptops on Windows, without PredatorSense.
-One 9 MB exe, no runtime, no Acer services.
+Control fans, power modes and keyboard lighting on Acer Predator laptops. Leave an overnight
+job running with the screen dark, or open the hardware controls to tune your laptop.
 
-Made on a **Predator Helios Neo 16 AI (PHN16-73)**. On this 2025 model the keyboard lighting is driven
-over HID by an ENE KB5130 chip and ignores the WMI calls older tools use, so those tools leave the
-keyboard dark; Kelvin talks to the chip directly. Other Predator and Nitro models with the same
-firmware interfaces may work; reports are welcome.
+**[Download Kelvin.exe](https://github.com/REPIRK/kelvin/releases/latest/download/Kelvin.exe)** · [Release notes](https://github.com/REPIRK/kelvin/releases/latest) · [SHA-256 checksums](https://github.com/REPIRK/kelvin/releases/latest/download/SHA256SUMS.txt)
 
-![Kelvin Monitor](docs/monitor.png)
+Windows · One portable executable · No Acer services required
 
-![Main](docs/main.png) ![Light](docs/light.png) ![Settings](docs/settings.png)
+## Get started
 
-## What it does
+Save `Kelvin.exe` in a folder you plan to keep, such as `%LOCALAPPDATA%\Programs\Kelvin`.
+The executable is unsigned. To verify the download, run `Get-FileHash .\Kelvin.exe -Algorithm SHA256`
+in PowerShell from that folder and compare the result with the checksum from the same release.
 
-- **Kelvin Monitor** shows CPU load, memory use, battery level, power source and display refresh rate
-  without asking for administrator access.
-- **Power modes**: Quiet, Balanced, Performance, Turbo, Eco, with rules for charger and battery.
-- **Fans**: Auto, Auto+ (the firmware's Auto run N% faster, learned per power mode), Max, fixed speed,
-  curve. In Fixed and Curve, 10 seconds at or above 95 °C triggers Max until the system stays
-  at or below 85 °C for 10 seconds. If the CPU temperature goes missing, custom control returns
-  to firmware Auto. An active heat guard keeps priority.
-- **Lighting**: 8 built-in effects plus Temperature (colour follows CPU/GPU heat), a colour per keyboard
-  zone, 8 ready-made schemes, the lid logo on or off, the mode key's LED showing the power mode, lights off
-  after N idle minutes.
-- **CPU turbo off** in Quiet and Eco (and optionally on battery): cooler and quieter.
-- **GPU mode**: Optimus, NVIDIA only, automatic (applies after a restart). Experimental.
-- **Apps keeping the RTX awake**, with one click to move an app to the integrated GPU.
-- Panel overdrive, 80% charge limit, USB charging while off, boot animation and sound.
-- Night schedule, Game Sync (settings while a game runs), refresh rate.
-- The PredatorSense key opens Kelvin (configurable, with 1-click *Detect* for any Acer model across Raw Input, HID and WMI); the Mode / Turbo key and Ctrl+Alt+P cycle power modes; Ctrl+Alt+F fans, L light, O window, with a minimalist on-screen toast.
-- **Overnight work** dims the desktop and requests that Windows keep running unattended tasks.
-  The hardware controller also supports Ctrl+Alt+D, tray access and backlight control.
-- Temperature in the tray icon when hardware control is running.
+| What you want to do | Where to start | Windows permission |
+| --- | --- | --- |
+| Check CPU load, memory, battery and display refresh rate | Open **Kelvin Monitor** by running `Kelvin.exe` | Standard user |
+| Keep a build, download or AI agent running overnight | Select **Dim & stay awake** | Standard user |
+| Control fans, lighting and power modes | Close PredatorSense and other fan controllers, then select **Start hardware control** | Administrator approval |
 
-## Install
+<p align="center">
+  <img src="docs/monitor.png" width="42%" alt="Kelvin Monitor showing system load and the Dim and stay awake button">
+  <img src="docs/main.png" width="44%" alt="Hardware control showing CPU and GPU temperatures, fan speed history and Auto+">
+</p>
 
-Download `Kelvin.exe` from [Releases](../../releases) into a folder you plan to keep.
-The executable is unsigned. Check its SHA-256 against the release notes with
-`Get-FileHash .\Kelvin.exe` in PowerShell.
+### Reinstall or upgrade
 
-Close PredatorSense and other Predator tools first; two programs driving the same fans undo each other
-(Kelvin shows a warning and a button to close them).
+1. Close Kelvin Monitor. If the controller is running, right-click its tray icon and choose **Exit**.
+   Closing the controller window only hides it.
+2. Replace `Kelvin.exe` in the same folder so existing shortcuts still work. Keep
+   `%LOCALAPPDATA%\Kelvin` intact. It holds your settings and learned fan speeds.
+3. Open the new copy. If you see **Hardware control is running**, check the tray for a controller
+   still running from an earlier copy.
 
-Open Kelvin and choose **Start hardware control** to apply your saved profiles and control fans
-and lights. Windows asks for administrator permission because Acer restricts the firmware
-interface. The controller stays in the system tray when you close its window. Use **Exit** in
-the tray menu before replacing an older copy.
+Upgrading from 2.4.x? Check **Task Scheduler Library** for a task named **Kelvin**. Disable it
+only after confirming that it starts your older Kelvin executable with `-hidden`.
+Kelvin 2.5 ignores that legacy argument.
 
-## Start with Windows
+### Start with Windows
 
-Only the monitor opens at sign-in. Starting hardware control requires a separate click
-and Windows approval each session. Kelvin no longer installs a copy of itself or registers
-an elevated scheduled task.
+In Kelvin Monitor, expand **Start with Windows** and select **Startup folder**.
+Place a normal shortcut to `Kelvin.exe` there. Open **Startup apps** to check or disable it.
+Remove the shortcut to stop launching Kelvin at sign-in.
 
-1. If upgrading from 2.4.x, check Task Scheduler Library for an old **Kelvin** task. Verify the
-   action points to your old Kelvin executable with `-hidden` before disabling that task.
-2. In Kelvin Monitor, expand **Start with Windows** and open **Startup folder**. Add a shortcut
-   to the copy of `Kelvin.exe` you want to use. Leave the shortcut at normal user privileges.
-3. In **Startup apps** you can enable or disable the entry. To remove it, delete the shortcut.
-
-If Windows Security blocks a file, leave protection enabled and check Protection History.
-Please report the detection name and Kelvin version in an issue. Keep personal paths and logs private.
+Only the monitor opens at sign-in. Hardware control requires a separate click and Windows
+approval each session. Kelvin does not register an elevated logon task.
 
 ## Overnight work
 
-Plug in the laptop, leave its lid open and choose **Dim & stay awake** in Kelvin Monitor.
-You can use this without starting hardware control. Kelvin asks Windows to keep the system and
-display active before dimming. It leaves the Windows power plan alone. An explicit shutdown
-command from you or a background task still works.
+Plug in the laptop and leave its lid open. Start your task, then select **Dim & stay awake**.
+Kelvin asks Windows to keep the system and display active while it darkens the desktop.
+An explicit shutdown command from your task can still turn off the computer.
 
-- A physical key, click or deliberate mouse movement restores the screen. To keep blocking
-  idle sleep after that, check **Stay awake even after the screen wakes**. Uncheck it or close
-  the monitor to release that additional request.
-- **Use 60 Hz if available** temporarily lowers the primary display refresh rate. Kelvin restores
-  the previous rate on wake if the display and mode are otherwise unchanged. App frame rates,
-  CPU speed and process priorities are left alone.
-- **Let desktop automation work** lets Windows-marked synthetic clicks and keystrokes through
-  without waking the display. The black overlay allows clicks through and asks Windows to omit
-  it from screen captures. Dimming is not a screen lock. Test your own automation before leaving
-  it unattended, since capture and input methods differ.
+| Option | What happens |
+| --- | --- |
+| **Use 60 Hz if available** | Temporarily lowers the primary display refresh rate. On wake, Kelvin restores the previous rate if the display configuration is unchanged. This does not set an application FPS limit. |
+| **Let desktop automation work** | Lets software-generated clicks and keystrokes marked by Windows pass through without waking the display. Kelvin asks Windows to omit the dark overlay from screen captures. |
+| **Stay awake even after the screen wakes** | Requests continuous wakefulness immediately. Uncheck it or close Kelvin Monitor to release the additional request. |
 
-The monitor's options apply to its current session. For the controller hotkey and tray menu,
-use **Settings → Screen**. On battery, Windows [can end power requests on Modern Standby systems](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-powersetrequest).
-Manual sleep, closing the lid and critical battery actions remain under Windows control.
+The first two options are on by default under **Dimming options**. They apply to the current monitor
+session. The controller has its own saved options under **Settings → Screen**.
 
-## Not verified everywhere
+**To wake the display**, press a physical key, click, scroll or move the mouse deliberately.
+Media and volume keys keep working in the dark.
 
-- **Fan speeds** in Auto+, Fixed and Curve: on the PHN16-73 the firmware keeps its own minimum speed
-  when hot. Settings → Fan control → *Check fan control* compares 12 seconds at 20% with 12 seconds at
-  100%. Use *Stop test* to end it early. The diagnostic stops on heat, missing CPU temperature,
-  sleep or a failed fan command.
-- **GPU mode** switching follows Acer's agent service as decoded by Linuwu-Sense; tested there on one
-  Nitro model.
+**Dimming leaves the desktop unlocked.** Test your agent's screen capture and input before leaving
+it unattended. Manual sleep, lid-close actions and critical battery protection still apply.
+On battery, [Windows can end power requests on Modern Standby systems](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-powersetrequest).
 
-Hardware control logs firmware activity in `%LOCALAPPDATA%\Kelvin\log.txt`. If you need to report
-a problem, share only the relevant lines after removing personal details.
+## Hardware control
 
-## Where the protocols come from
+Kelvin was built on a **Predator Helios Neo 16 AI (PHN16-73)**. Available controls depend on your
+firmware. Other Predator and Nitro models with compatible interfaces may work.
 
-- Lighting report 0xA4 and its fields: Acer's own `AcerLightingService` driver package; effect bytes as in
-  [kbrgb](https://github.com/shwetankg07/kbrgb).
-- Firmware method ids, misc settings, USB charging values, the key event, GPU mode: Linux `acer-wmi` and
-  [Linuwu-Sense](https://github.com/0x7375646F/Linuwu-Sense).
-- Started as a rewrite of [Acer-P-Helper](https://github.com/supesonly/Acer-P-Helper) (MIT, see
-  `LICENSE-Acer-P-Helper`).
+- **Power** — Quiet and Balanced work on either power source. Performance and Turbo require AC.
+  Eco is available on battery. Set charger rules, quiet hours and per-game profiles with Game Sync.
+- **Fans** — Select Auto, Auto+, Max, fixed speed or a custom curve. Auto+ learns the firmware's
+  usual fan speeds for each power mode and temperature, then adds your chosen percentage.
+- **Lighting** — Pick one of nine effects, including Temperature. Choose Static for independent
+  zone colours. Adjust the lid logo, mode key LED and idle timeout.
+- **Graphics** — See which apps keep the RTX awake. **Use integrated GPU** takes effect the next
+  time the app starts. Switching GPU modes is experimental and requires a restart.
+- **Battery and display** — Set an 80% charge limit, USB charging while powered off, panel overdrive
+  and refresh rate on supported models.
 
-Not affiliated with Acer. Predator and PredatorSense are Acer's trademarks. Use at your own risk.
+<p align="center">
+  <img src="docs/light.png" width="44%" alt="Static keyboard lighting with four colour zones and an idle timer">
+  <img src="docs/settings.png" width="44%" alt="Power and graphics preferences with separate charger and battery rules">
+</p>
 
-## Build
+### Before enabling the controller
 
-```
+By default, Kelvin adjusts the Windows power plan for each mode and restores its overrides on
+a normal **Exit**. It also turns off Acer's boot animation and sound on supported firmware.
+
+If MSI Afterburner is detected, profile sync is enabled by default. On AC power, Kelvin selects
+your existing **Profile 1** for Quiet or Balanced and **Profile 2** for Performance or Turbo.
+Review those profiles first. You can turn sync off under **Settings → Graphics**.
+
+### Controller shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+Alt+D` | Dim the screen and keep the laptop awake |
+| `Ctrl+Alt+O` | Show or hide the controller |
+| `Ctrl+Alt+P` | Cycle through available power modes |
+| `Ctrl+Alt+F` | Cycle Auto → Auto+ → Max |
+| `Ctrl+Alt+L` | Toggle keyboard lighting |
+
+The PredatorSense key opens Kelvin by default. The Mode / Turbo key cycles power modes.
+Use **Settings → App** to change the bindings or detect a key.
+
+### Fan diagnostics and safeguards
+
+**Settings → Fan control → Check fan control** compares 12 seconds at 20% with 12 seconds at
+100%. Choose **Stop test** to cancel. The check stops if either sensor reaches 95 °C, the CPU
+reading disappears, a fan command fails or the laptop resumes from sleep. Exiting during a test
+returns control to firmware Auto. Some models enforce a minimum speed when hot.
+
+In Fixed and Curve modes, 10 seconds at or above 95 °C triggers Max. The heat guard releases
+after 10 seconds at or below 85 °C. If the CPU reading disappears, custom control falls back
+to Auto unless the heat guard is already active.
+
+## Troubleshooting
+
+- **Windows Security blocked Kelvin** — Keep protection enabled and check Protection History.
+  Report the detection name and Kelvin version in an [issue](https://github.com/REPIRK/kelvin/issues).
+- **Missing controls or unexpected behaviour** — Include your laptop model and the steps to
+  reproduce the problem. The controller logs firmware activity to `%LOCALAPPDATA%\Kelvin\log.txt`.
+  Share only relevant lines after removing personal information.
+
+## Build on Windows
+
+With the Rust MSVC toolchain and Windows SDK installed, run the following from the repository root.
+
+```powershell
 cargo test --locked --all-targets
 cargo build --locked --release
 ```
 
-`cargo run --example probe` checks the lighting controller and the WMI class; `cargo run --example shots`
-renders the screenshots above with demo data.
+The executable is in `target\release\Kelvin.exe`. Run `cargo run --example probe` to check
+the lighting controller and WMI class. Run `cargo run --example shots` to render the Main,
+Light and Settings tabs with demo data.
+
+## Hardware notes and credits
+
+The PHN16-73 uses an ENE KB5130 lighting controller over HID. Kelvin talks to it directly
+because this model ignores the older lighting commands sent through WMI.
+
+- Lighting report 0xA4 and its fields come from Acer's `AcerLightingService` driver package.
+  Effect bytes follow [kbrgb](https://github.com/shwetankg07/kbrgb).
+- Firmware method IDs, USB charging values, key events and GPU modes draw on Linux
+  `acer-wmi` and [Linuwu-Sense](https://github.com/0x7375646F/Linuwu-Sense).
+- Kelvin started as a rewrite of [Acer-P-Helper](https://github.com/supesonly/Acer-P-Helper).
+  See its [MIT notice](LICENSE-Acer-P-Helper).
+
+Kelvin is independent of Acer. Predator and PredatorSense are Acer trademarks. Use at your own risk.
 
 ## License
 
-MIT
+[MIT](LICENSE)
